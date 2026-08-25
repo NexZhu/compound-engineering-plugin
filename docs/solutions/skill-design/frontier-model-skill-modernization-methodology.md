@@ -44,7 +44,7 @@ Read the skill top to bottom and tag each instruction block:
 
 The test: *would a strong model behave correctly given only the principle?* If yes, it's JUDGMENT. If the skill produces wrong file paths, wrong agent counts, or broken handoffs without it, it's PROTOCOL.
 
-This refines (not replaces) the three-level prescription model in the plugin's AGENTS.md Skill Design Principles — hard rules / strong guidance / trust. Protocol maps to hard rules; the protocol-vs-judgment test decides which of the other two levels a block deserves.
+This refines (not replaces) the prescription-calibration framework in `docs/solutions/skill-design/portable-agent-skill-authoring.md` section "Separate protocol from judgment." Protocol maps to hard rules; the protocol-vs-judgment test decides which of the other two levels a block deserves.
 
 ### 2. Establish the orchestrator-model floor before cutting anything
 
@@ -53,6 +53,8 @@ Pruning JUDGMENT prescription is only safe if the skill realistically runs on fr
 ### 3. Prune: compress each JUDGMENT block to principle + ONE contrast pair
 
 The compression rule: replace the enumeration with the underlying principle and a single minimal contrast pair that makes the boundary unmistakable. Example from ce-ideate: a list of vague-phrase examples became "`browser sniff` is identifiable, `quick wins` is not — vagueness is about referent, not length." One pair carries the distinction; seven rows of table did not carry more. Also deduplicate: triplicated boilerplate becomes one full copy + pointers. This matches the broader principle: prefer principles + a named test over enumerated specifics — specifics drift. (auto memory [claude])
+
+The retained pair is not decoration, and the floor in step 2 is not only about model size. A frontier model can read literally enough to stop instantiating a principle once its concrete instance is gone, so where the enumeration existed because a real failure was observed, keep one instance subordinated under the principle and prove the compression by running the most literal host in the skill's shipping matrix — not by asserting the floor in review notes (`subordinate-the-failing-shape-to-the-condition.md`).
 
 ### 4. Tier: define cost tiers semantically, once, and reference by name
 
@@ -73,7 +75,7 @@ Rules that travel with the tiers:
 Two independent levers:
 
 - **Reference extraction pays only for CONDITIONAL or LATE-SEQUENCE content.** Early unconditional content gains nothing — it would be read at start and carried anyway, plus a read round-trip. The test: *how many turns of other work happen before this content executes, and might it never execute?* ce-ideate's Phase 2 (~100 lines, ~22% of the file, runs after 5-8 turns of grounding) qualified; Phase 0 gating did not.
-- **Data flows usually dominate prose.** Measure both: 5 scouts × 150-line dossiers ≈ 10k tokens carried every subsequent turn if returned inline — more than the entire SKILL.md (~6k). Fix: subagents write outputs to scratch files (`/tmp/compound-engineering/<skill>/<run-id>/...`), return a 3-5-line gist; downstream agents receive paths and read the files themselves. This extends the established path-passing pattern (`skill-design/pass-paths-not-content-to-subagents.md`) with the gist refinement: the orchestrator keeps just enough orientation to route, never the bulk.
+- **Data flows usually dominate prose.** Measure both: 5 scouts × 150-line dossiers ≈ 10k tokens carried every subsequent turn if returned inline — more than the entire SKILL.md (~6k). Fix: subagents write outputs to scratch files (`/tmp/compound-engineering-<effective-uid>/<skill>/<run-id>/...`, `$TMPDIR` fallback per AGENTS.md Scratch Space), return a 3-5-line gist; downstream agents receive paths and read the files themselves. This extends the established path-passing pattern (`skill-design/pass-paths-not-content-to-subagents.md`) with the gist refinement: the orchestrator keeps just enough orientation to route, never the bulk.
 
 ### 6. Load-stub design: make extracted references information-asymmetric
 
@@ -165,7 +167,7 @@ in your final message.
 After:
 
 ```
-Write your dossier to /tmp/compound-engineering/<skill>/<run-id>/evidence-<axis-slug>.md.
+Write your dossier to /tmp/compound-engineering-<effective-uid>/<skill>/<run-id>/evidence-<axis-slug>.md.
 Return only a 3-5 line gist plus the file path. Downstream agents read
 the file themselves; the orchestrator never does.
 ```
@@ -204,5 +206,5 @@ The before version leaves enough inline (phase name, "dispatch the agents") to i
 - `docs/solutions/skill-design/safe-auto-rubric-calibration.md` — earlier eval-methodology precedent (fixture-based grading, variance awareness) consistent with step 7.
 - `docs/solutions/skill-design/paired-old-vs-new-injection-skill-evals.md` — sharpens step 7's fresh-subagent grading into a controlled old-vs-new blind A/B that separates demonstrated improvement from no-regression.
 - `docs/solutions/best-practices/ce-pipeline-end-to-end-learnings.md` — evidence that `model:` params propagate to all conversion targets (step 4).
-- Plugin `AGENTS.md` → Skill Design Principles — the prescription-calibration framework this methodology refines; and the conditional/late-sequence extraction rule step 5 operationalizes.
+- `docs/solutions/skill-design/portable-agent-skill-authoring.md` → "Separate protocol from judgment" — the prescription-calibration framework this methodology refines; "Load instructions when they can change behavior" is the live conditional/late-sequence extraction rule that step 5 operationalizes.
 - GitHub issues #714 and #374 — historical reference-load failures in the same family step 6 addresses.

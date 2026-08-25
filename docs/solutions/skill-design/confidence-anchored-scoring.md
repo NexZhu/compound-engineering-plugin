@@ -76,11 +76,20 @@ Document review inverts all three:
 2. **Doc review is low-frequency and private.** One review per plan, not per PR. Surfaced findings are dismissed with a keystroke via the routing menu; they are not public commentary.
 3. **Premise claims have a natural confidence ceiling.** "Is the motivation valid?" and "does this scope match the goal?" cannot be verified against ground truth. Personas working in strategy, premise, and adversarial domains (product-lens, adversarial) legitimately cap at anchors 50-75 because full verification is not possible from document text alone. A `>= 80` filter would silence those personas.
 
-Filter at `>= 50` for doc review; let the routing menu handle volume. Dismissing a surfaced finding is cheap; missing a real concern is expensive.
+Filter at `>= 50` for doc review; missing a real concern is expensive.
+
+> **Correction (2026-08-13).** This section originally continued "let the routing menu handle volume.
+> Dismissing a surfaced finding is cheap." **The second half was wrong, and it is the assumption that
+> produced a 34-finding review no human would read.** Dismissing one finding is cheap; being asked
+> thirty times is not, because the cost is not per-keystroke — it is the reader holding thirty open
+> questions at once and losing track of which ones mattered. A permissive gate is only safe when
+> something downstream converts volume into few decisions. The threshold itself survives: the fix was
+> to batch settled corrections into one grouped confirmation, so a low gate feeds a short question
+> list rather than a long menu. Keep `>= 50`; do not keep the reasoning that the menu absorbs volume.
 
 ## When to port this pattern
 
-- Other persona-based review skills with similar economics (no linter backstop, one-shot consumption, dismissal cheap via routing). Default threshold for such skills: `>= 50`.
+- Other persona-based review skills with similar economics (no linter backstop, one-shot consumption) **that batch settled items rather than asking per finding**. Default threshold for such skills: `>= 50`. Without the batching, a low gate hands the reader every finding individually — see the correction above.
 - Any scoring workflow where the model is asked to self-report confidence on a continuous scale and clustering on round numbers is observed.
 
 ## When NOT to port directly
@@ -135,11 +144,11 @@ The threshold divergence from ce-doc-review (`>= 50`) is correct for the same re
 
 ### Validation pass (Stage 5b): the deferred follow-up, now landed
 
-The ce-doc-review plan deferred a "neutral-scorer second pass" to a follow-up plan. ce-code-review implements it as **Stage 5b**: an independent validator sub-agent per surviving finding, mode-conditional dispatch, and a 15-finding budget cap.
+The ce-doc-review plan deferred a "neutral-scorer second pass" to a follow-up plan. ce-code-review implements it as **Stage 5b**. The original landing was an independent validator sub-agent per surviving finding with a 15-finding budget cap. Live code runs **one** validator batch (`finish-review.md` Stage 5b + `validator-batch-template.md`) and forbids emitting `safe_auto` (`action-class-rubric.md` remaps peer `safe_auto` → `gated_auto`). Mode token `autofix` is no longer apply authority.
 
 - **Why now for code review, not doc review:** code review has externalizing modes (autofix applies fixes, headless returns findings to programmatic callers) where false positives have real cost — wrong fixes get committed, downstream automation acts on bad signal. Doc review's worst case is a noisy report a user dismisses with a keystroke; code review's worst case is a wrong-fix PR getting merged.
 - **Mode-conditional dispatch:** validation runs in `headless`, `autofix`, and the interactive LFG/File-tickets routing paths. It is skipped in interactive walk-through (the human is the per-finding validator) and report-only (nothing is being externalized). This scopes cost to the cases where false positives have real cost.
-- **Per-finding parallel dispatch, not batched:** independence is the design point. A single batched validator looking at all findings together pattern-matches across them and recreates the persona-bias problem we are escaping. Per-file batching is left as a future optimization for reviews with many findings clustered in few files.
+- **Dispatch shape:** independence was the original design point (per-finding parallel, not batched). Live Stage 5b is a single validator batch; treat the per-finding paragraph below as historical rationale, not the current dispatch.
 - **No `validated` field on findings:** an early plan added a `validated: boolean` field; it was removed during planning. Surviving findings post-validation are validated by definition (rejected ones are dropped); in modes where validation does not run, the run's mode tells consumers everything they need. A field constant within any mode does no work.
 - **Conservative failure mode:** validator timeout, malformed output, or dispatch error → drop the finding. Unverified findings should not externalize.
 
@@ -189,7 +198,7 @@ Apply the full bundle (anchored rubric + validation pass + mode-aware demotion +
 3. The skill is invoked frequently enough that wasted runs are visible (skip-conditions are pure win in this case; modest cost in low-volume cases).
 
 Apply only the **anchored rubric** (the ce-doc-review subset) when:
-- The skill is single-shot or dismissal is cheap via UI/menu — validation pass adds cost without protecting anything that wasn't already going to be triaged by a human.
+- The skill is single-shot, or a human triages every finding before anything acts on it — a validation pass adds cost without protecting anything that was not already going to be reviewed. (This condition used to read "dismissal is cheap via UI/menu"; see the correction above — a menu offering Skip does not make a surfaced finding cheap.)
 - The skill operates on premise/strategy claims that lack ground-truth verification — anchor 100 is unreachable; threshold should be `>= 50`.
 
 Skip the entire pattern when:

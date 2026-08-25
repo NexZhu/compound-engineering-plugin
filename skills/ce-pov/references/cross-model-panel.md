@@ -29,6 +29,36 @@ not present it as different-model corroboration. If the host family is unknown,
 automatic discovery excludes any candidate whose independence cannot be
 verified rather than guessing.
 
+Attest the host harness and its serving family as two separate tokens:
+
+```bash
+if [ "${CLAUDECODE:-}" = "1" ]; then XHOST_HARNESS=claude; XHOST_FAMILY=claude;
+elif [ -n "${CODEX_SANDBOX:-}${CODEX_SANDBOX_NETWORK_DISABLED:-}${CODEX_SESSION_ID:-}${CODEX_THREAD_ID:-}${CODEX_CI:-}" ]; then XHOST_HARNESS=codex; XHOST_FAMILY=codex;
+elif [ "${GROK_AGENT:-}" = "1" ] || [ -n "${GROK_SESSION_ID:-}" ]; then XHOST_HARNESS=grok; XHOST_FAMILY=grok;
+elif [ -n "${CURSOR_AGENT:-}${CURSOR_CONVERSATION_ID:-}" ]; then XHOST_HARNESS=cursor; XHOST_FAMILY=unknown;
+else XHOST_HARNESS=unknown; XHOST_FAMILY=unknown; fi
+```
+
+Both tokens come from the same peer-key vocabulary as the targets above, never
+from a provider's corporate name: `<host-serving-family>` (`XHOST_FAMILY`) is
+`codex`, `claude`, `grok`, `composer`, or `unknown`. `<host-harness>`
+(`XHOST_HARNESS`) is `codex`, `claude`, `grok`, `cursor`, or `unknown`. The
+snippet is evidence, not the verdict: it resolves the harnesses whose
+environment markers it already names, and where it yields `unknown` on a harness
+you can identify from your own runtime, attest what you know instead. A harness
+the snippet does not name needs no new branch here.
+
+Cursor is the one identity self-knowledge cannot complete, because the harness
+does not determine the serving model: it keeps harness `cursor` and family
+`unknown` unless an observable serving-family attestation lets you set
+`XHOST_FAMILY` to `codex`, `claude`, `grok`, or `composer`.
+Never infer serving family from the Cursor brand.
+
+Section 4 passes `XHOST_FAMILY` as the worker's first argument and
+`XHOST_HARNESS` as `CROSS_MODEL_HOST_HARNESS`; a provider name such as
+`anthropic`, `openai`, or `xai` in either slot fail-closes the job with no
+artifact.
+
 `Cursor` and `Composer` are distinct targets:
 
 - `cursor` uses `cursor-agent` with no forced model, allowing Cursor's configured
@@ -37,8 +67,8 @@ verified rather than guessing.
   `independence_verified: false`.
 - `composer` requests the current compatible Composer model through
   `cursor-agent`.
-- `grok` prefers the native Grok CLI and may use a Grok model through Cursor
-  only when that intermediary is separately allowed and sanctioned.
+- `grok` prefers the native Grok CLI; Grok through Cursor is a different route
+  and recipient. Section 3 binds which token.
 
 Apply exactly one participation branch:
 
@@ -145,11 +175,14 @@ fail-closes on anything else (including route-shaped guesses like `codex-cli`):
 | `cursor` | `cursor` |
 | `composer` | `composer` |
 
-Binary presence proves only that a route is a candidate. Use an available
-non-egressing authentication or capability probe when the harness exposes one,
-and do not call a route usable until it returns a valid artifact. Classify a
-failed run from its structured diagnostics rather than guessing from a generic
-terminal state.
+The host harness does not choose the Grok route. Target `grok` binds `grok-cli` when that CLI is installed. Bind `grok-cursor` only when the user asked for Grok through Cursor, or when the grok CLI is absent and Cursor is a sanctioned recipient.
+
+Binary presence proves only that a route is a candidate. Pre-dispatch capability
+evidence may refine the fixed route only when the current host context makes that
+evidence authoritative. Do not preflight authentication there: the
+provider-capable worker attempt owns authentication truth, and a valid artifact
+is the usability proof. Classify a failed run from its structured diagnostics
+rather than guessing from a generic terminal state.
 
 The dispatched worker runs only the fixed route. It must return failure to the
 host rather than automatically hopping to another provider or intermediary. If
@@ -208,13 +241,12 @@ partial-panel degradation rule.
 
 Use `scripts/cross-model-pov.sh` from this skill's directory to run one resolved
 fixed route per peer, and `scripts/peer-job-runner.py` for detached lifecycle
-control. Follow the worker's current usage rather than reconstructing provider
-arguments. Pass the fixed target/route, any host-resolved same-family model
-override, the canonical scope and identity, payload path, and round output
-directory. Pass the actual repository root separately from any narrower read
-root, and pre-create the round output directory as private scratch outside the
-repository. For named peers, start one job per exact target; for a selected panel,
-start one job per selected peer. Start all jobs before waiting.
+control. Fill in the start command below rather than reconstructing the worker's
+arguments from its usage header. Pass the actual repository root separately from
+any narrower read root, and pre-create the round output directory as private
+scratch outside the repository. For named peers, start one job per exact target;
+for a selected panel, start one job per selected peer. Start all jobs before
+waiting.
 
 **At the defaults, the peer budget needs nothing from you.** This skill's worker
 self-bounds at 600s and the runner supervisor derives a floor of 1230s, so the
@@ -247,6 +279,58 @@ execution rather than presence.
 PY="$(for c in python3 python py; do command -v "$c" >/dev/null 2>&1 && "$c" -c '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$PY" ] || { echo "no working Python 3 interpreter on PATH" >&2; exit 1; };
 ```
 
+**Host command-sandbox boundary.** The detached worker inherits the permission
+context of the `start` call that launches it. Before executing that exact call,
+treat `CODEX_SANDBOX_NETWORK_DISABLED` as a positive signal that the current
+Codex command sandbox cannot reach the provider; unsetting it does not change
+the sandbox policy. A DNS or authentication failure alone is not proof of that
+condition. Use the narrowest host permission that restores the fixed route's
+provider connection. When Codex exposes only full command escalation, attach
+this request to the exact `peer-job-runner.py start ...` tool call after the
+existing egress disclosure:
+
+```json
+{
+  "sandbox_permissions": "require_escalated",
+  "justification": "Allow the disclosed read-only cross-model panel request to reach the fixed external provider."
+}
+```
+
+Disclose that this is not launcher-only isolation: the detached worker inherits
+that launch context for its lifetime, so the adapter's declared read-only/tool
+restrictions — not the Codex command sandbox — bound the peer while the subject
+egresses. If the grant is denied or unavailable, do not execute `start`; create
+no peer job, drop that voice, and continue with the surviving panel. After
+`start` returns a job id, any network, authentication, or provider failure is a
+started-job outcome and follows the ordinary terminal/recovery rules; keep
+`status`, `wait`, `result`, and `reap` sandboxed because they need no provider
+connection.
+
+Start one job per peer with the command below, filling every `<...>` slot. Set
+`SKILL_DIR` to the absolute directory of **this** skill's `SKILL.md`; the Bash
+tool's CWD is the user's project on every host, not the skill directory.
+
+```bash
+SKILL_DIR="<absolute path of the directory containing the SKILL.md you just read>";
+PY="$(for c in python3 python py; do command -v "$c" >/dev/null 2>&1 && "$c" -c '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$PY" ] || { echo "no working Python 3 interpreter on PATH" >&2; exit 1; };
+CE_PEER_HARD_SECS= "$PY" "$SKILL_DIR/scripts/peer-job-runner.py" start --skill ce-pov --run-id "<run-id>" --label "<target>" --result-path "<run-dir>/pov-<target>.json" -- env CROSS_MODEL_HOST_HARNESS="<host-harness>" CROSS_MODEL_REPO_ROOT="<repo-root>" CROSS_MODEL_READ_ROOT="<read-root>" CROSS_MODEL_SCRATCH_PARENT="<scratch-dir>" bash "$SKILL_DIR/scripts/cross-model-pov.sh" "<host-serving-family>" "<fixed-route>" "<payload-path>" "<run-dir>"
+```
+
+- `<host-serving-family>` is `codex`, `claude`, `grok`, `composer`, or
+  `unknown`; `<host-harness>` is `codex`, `claude`, `grok`, `cursor`, or
+  `unknown`. Both are the Section 1 attestation, not a provider name.
+- `<fixed-route>` is the sanctioned route token from Section 3's table;
+  `<target>` is its resolved target, with `grok-cli` and `grok-cursor`
+  collapsing to `grok`.
+- `<payload-path>` is this round's mode-600 payload and `<run-dir>` the
+  pre-created round output directory; `<scratch-dir>` is the Phase 1 scratch
+  root, and `<run-id>` its basename.
+- `<read-root>` is Section 2's normalized workspace root and `<repo-root>` the
+  actual repository root containing it.
+- Add `CROSS_MODEL_INCLUDE_PATHS` / `CROSS_MODEL_EXCLUDE_PATHS` only when
+  Section 2 resolved patterns, and `CROSS_MODEL_MODEL_OVERRIDE_TARGET` /
+  `CROSS_MODEL_MODEL_OVERRIDE` only for a Section 3 same-family substitution.
+
 Record every job id and the epoch after the final start. Poll all jobs in
 bounded slices (resolve `$PY` again in each tool call — shells do not persist):
 
@@ -277,23 +361,32 @@ Classify every started job from its terminal state; `done` alone does not
 prove a usable artifact exists.
 
 Read artifacts and logs only through the runner's ownership-checked `result`
-interface. Accept only schema-shaped artifacts with non-empty `position` and
-`reasoning`, a valid `movement`, and the route/model receipt tuple. Initial
-responses require `movement: initial`; reconcile responses require `moved` or
-`held` plus what changed or why the new evidence was insufficient.
+interface. Accept only schema-shaped artifacts whose `position` is a settled
+answer to the framed question, with non-empty `reasoning`, a valid `movement`,
+and the route/model receipt tuple. Settledness is the peer's own declaration
+through the schema's required `final` flag, never a reading of its prose: a
+settled `Blocked — …` verdict marked `final: true` is a usable answer, while
+any shaped artifact whose `final` is not true is a placeholder. The worker
+retries a non-final artifact once on the same route with a final-answer
+requirement, inside the same hard window, and if it recurs or no window
+remains drops the voice with `peer skip evidence: non-final position`. Should
+a non-final artifact still reach you, treat it as no usable artifact, not as a
+peer voice. Initial responses require `movement: initial`; reconcile
+responses require `moved` or `held` plus what changed or why the new evidence
+was insufficient.
 
 Attribute from the receipt, never expectation. Record target, actual
 harness/intermediary route, requested model, served model, and
 `independence_verified` separately. A served model of `unverified` remains
 unverified. If a job yields no usable artifact, use bounded `peer skip evidence`
 from its log to state an observed quota, authentication, or route failure; never
-invent a cause. An authentication-shaped peer failure (`not logged in`, `please
-log in`, 401, or CLI text prompting login) describes only the peer's execution
-context: a sandboxed host — e.g. a restricted Codex task denying spawned commands
-network or keychain access — produces the identical signal to a genuine account
-logout, so state it as a cross-model execution-context authentication failure and
-never report it as the user's account being logged out or prompt the user to run
-a login command on that basis.
+invent a cause. Attribute an account authentication failure only after
+provider-capable dispatch is positively established by the launch context or
+provider response; then report the observed failure and login or
+credential-refresh remediation. Without that proof, authentication-shaped peer
+text describes only the peer's execution context: a sandboxed host can produce
+the same signal as a genuine logout, so never report it as the user's account
+being logged out or prompt a login command.
 
 ## 5. Detect dissent, verify claims, and reconcile
 
@@ -362,7 +455,9 @@ note:
   add **Further rounds:** recommend a specific bounded extension with its new
   evidence path, or recommend stopping because no additional exchange is likely
   to change the result.
-- **Partial:** name surviving and dropped targets and the observed failure state.
+- **Partial:** name surviving and dropped targets and the observed failure state
+  (for example quota, authentication, timeout, or a non-final placeholder
+  position that survived the bounded retry).
 - **No survivor:** deliver the solo POV with "cross-model check unavailable or
   incomplete." When a summons was present but the panel branch never entered
   (no reachable peers, or the branch never fired), still state that panel status —
@@ -411,3 +506,10 @@ Remove every consumed job directory, round output directory, payload, raw log,
 and result beneath this run's private scratch root on success, failure, timeout,
 interruption, and reap. Never delete outside the current run root. Peer reasoning
 and project context must not outlive their use.
+
+## Participation, announcement, and disclosure (relocated from the body)
+
+A summons is an **affirmative** request to consult or reconcile peers, detected by reasoning over the invocation context — the user's wording or a calling skill's args. Wording that declines consultation ("solo POV, do not cross-check") or merely recounts a past cross-check names the same terms without asking for one, and is not a summons: peers are not dispatched and no project context leaves the run. For an affirmative request, a caller's paraphrase in one channel never cancels a summons still present in another; only a summons erased from every readable channel upstream is unrecoverable here.
+Invoking a named peer, an explicit cross-check, or `oracle` authorizes the panel protocol's normal read-only consultation against this project. Announce the selected peers before dispatch; ask only when a retry adds an unexpected recipient or intermediary, or an active instruction requires separate approval. Peers inspect the shared working tree directly and cannot edit it. The panel protocol preserves an unbiased initial round, bounds evidence-based reconciliation while honoring user-supplied pass limits, and attributes only receipt-supported independence.
+Any POV delivered after a summons states which peers ran, or that none did and the observed reason; if no panel runs after a summons, keep the verdict content unchanged but add that panel-status line rather than shipping a bare solo verdict. A POV with no summons keeps the solo result unchanged with no panel note.
+Keep the host's own frozen position out of an independent peer's initial context; expose it only when the requested task is to critique that position or when a later reconciliation round compares already-formed views.
