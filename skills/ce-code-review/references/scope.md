@@ -40,10 +40,10 @@ Apply skip rules in order:
 
 When any skip rule fires, stop without dispatching reviewers. **Default mode:** emit the reason as plain text. **`mode:agent`:** emit JSON only — `{"status":"skipped","reason":"<same message>"}` — so programmatic callers can parse the outcome. **Standalone**, **`base:`**, and **branch-remote** paths are unaffected. **Draft PRs are reviewed normally.**
 
-If no skip rule fires, fetch PR metadata **without checkout**:
+If no skip rule fires, fetch PR metadata **without checkout**. The immutable endpoint OIDs are required for remote scope:
 
 ```
-gh pr view <number-or-url> --json title,body,baseRefName,headRefName,headRefOid,isCrossRepository,url,files,reviews,comments --jq '{title, body, baseRefName, headRefName, headRefOid, isCrossRepository, url, files: [.files[].path], hasPriorComments: ((.reviews | map(select(.state != "APPROVED" or .body != "")) | length) > 0 or (.comments | length) > 0)}'
+gh pr view <number-or-url> --json title,body,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,url,files,reviews,comments --jq '{title, body, baseRefName, baseRefOid, headRefName, headRefOid, isCrossRepository, url, files: [.files[].path], hasPriorComments: ((.reviews | map(select(.state != "APPROVED" or .body != "")) | length) > 0 or (.comments | length) > 0)}'
 ```
 
 Set `BASE:` to `pr:<number-or-url>` (logical marker — not a git SHA). Set `UNTRACKED:` from `git ls-files --others --exclude-standard` on the **current** checkout (usually empty during PR-remote review).
@@ -60,14 +60,17 @@ Set `BASE:` to `pr:<number-or-url>` (logical marker — not a git SHA). Set `UNT
 **Diff by scope mode** (do not mix remote and local diffs — contradictory hunks cause false positives):
 
 - **`local-aligned`:** Resolve `<resolved-base-ref>` from `baseRefName` (fetch if needed). Compute `BASE=$(git merge-base HEAD <resolved-base-ref>)`, then set `FILES:` from `git diff --name-only $BASE` and `DIFF:` from `git diff -U10 $BASE` (includes committed, staged, and unstaged changes on the PR branch). Do **not** call `gh pr diff` or append remote hunks — when unpushed fixes exist, the local tree is canonical. Note in Coverage: `scope: local-aligned (PR; local tree diff)`.
-- **`pr-remote`:** Set `FILES:` from the PR `files` array. Set `DIFF:` from `gh pr diff <number-or-url> --color=never`. If `gh pr diff` fails, stop with an actionable error — do not fall back to checkout.
+- **`pr-remote`:** Do not materialize `FILES:` or `DIFF:` until the immutable endpoint helper below succeeds. Then set `FILES:` from `git diff --name-only "$PR_BASE_REF" "$PR_HEAD_REF"` and `DIFF:` from `git diff -U10 "$PR_BASE_REF" "$PR_HEAD_REF"`. These fetched refs are the canonical remote snapshot; do not call `gh pr diff`, reuse the earlier mutable `files` array as review scope, or mix GitHub diff output with the immutable source refs.
 
-When **`pr-remote`**, before Stage 4:
+For **`pr-remote`**, compute the merge base from immutable PR base/head OIDs before reviewer dispatch. Run the bundled helper once with the repository root, the PR's Git remote, the PR number as the run namespace, and the `baseRefOid` / `headRefOid` values:
 
-1. Best-effort fetch PR head without checkout: `git fetch --no-tags origin <headRefName>:refs/review/pr-<number>-head` (substitute PR number from metadata).
-2. When fetch succeeds, set `PR_HEAD_REF=refs/review/pr-<number>-head` for reviewers and validators. When fetch fails, omit `PR_HEAD_REF` and note in Coverage — reviewers must rely on diff hunks only.
-3. Best-effort fetch the PR base without checkout: `git fetch --no-tags origin <baseRefName>`. When it succeeds, resolve a concrete ref with `git rev-parse FETCH_HEAD` and set `PR_BASE_REF` to that SHA — a **real git base ref** reviewers and validators use for file-level git diffs (e.g. `data-migration-reviewer` runs `git diff <PR_BASE_REF> -- db/schema.rb`/`structure.sql`). The `pr:<number-or-url>` logical marker in `BASE:` stays the scope marker; `PR_BASE_REF` is the diffable base. When the fetch fails, omit `PR_BASE_REF` and note in Coverage — schema-drift and other git-diff checks fall back to diff hunks only and must **not** assume `main`.
-4. Include `<pr-scope-mode>pr-remote</pr-scope-mode>` and, when set, `<pr-head-ref>...</pr-head-ref>` and `<pr-base-ref>...</pr-base-ref>` in the Stage 4 review context bundle.
+```bash
+SKILL_DIR="<absolute path of the directory containing the ce-code-review SKILL.md you read>";
+NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$NODE" ] || { echo "no working Node runtime on PATH" >&2; exit 1; };
+"$NODE" "$SKILL_DIR/scripts/pr-scope.mjs" "<repo>" "<remote>" "<number>" "<baseRefOid>" "<headRefOid>"
+```
+
+Load the helper JSON fields `base_oid_ref`, `head_oid_ref`, `base_sha`, and `head_sha`, and require `status: ok`. Set `PR_BASE_OID_REF=base_oid_ref`, `PR_HEAD_REF=head_oid_ref`, `PR_BASE_REF=base_sha`, and the receipt's concrete head from `head_sha`; `PR_BASE_REF` and receipt `base_sha` are the computed merge base, not the base branch tip. Materialize `FILES:` and `DIFF:` only from `git diff --name-only "$PR_BASE_REF" "$PR_HEAD_REF"` and `git diff -U10 "$PR_BASE_REF" "$PR_HEAD_REF"`. If the helper or either diff command fails, or helper output is malformed or incomplete, fail before reviewer dispatch. Never fall back to mutable branch names, the unrelated checkout, GitHub's separately fetched patch, or diff-only inspection. Keep `BASE: pr:<number-or-url>` only as the report marker, and include the required `pr-remote`, head-ref, and base-ref fields in the Stage 4 context.
 
 Reviewers and Stage 5b validators in **`pr-remote`** mode must **not** Read/Grep workspace paths for files in `FILES:`. Inspect via `git show <PR_HEAD_REF>:<path>` when `PR_HEAD_REF` is set, otherwise use only the provided diff hunks. **`local-aligned`** uses normal workspace inspection.
 

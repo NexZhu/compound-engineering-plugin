@@ -12,20 +12,6 @@ Converge cross-cutting documents faster by preparing coverage once, remediating 
 
 **REQUIRED SUB-SKILL:** Invoke `ce-doc-review` through the host's normal skill-invocation mechanism for every review wave. Do not copy, paraphrase, or reimplement its persona selection, dispatch, synthesis, classifications, auto-fix rules, interaction model, or cross-model behavior.
 
-## Setup
-
-Run this once at the start of this invocation, before any subagent or sub-skill dispatch, and follow the directives it prints — except where one conflicts with this skill's own rules on asking the user questions, including `mode:non-interactive`, in which case this skill's rules win and no blocking question is asked. Run the fence exactly as written as its own command: do not pipe, filter, truncate, redirect, chain, or wrap it in command substitution. Its output opens with `=== skill context` and ends with `CE_CONTEXT_END`; if exactly one marker is present, rerun the fence verbatim once. Otherwise never rerun it in the same invocation.
-
-```bash
-SKILL_DIR="<absolute path of the directory containing the SKILL.md you just read>";
-NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >/dev/null 2>&1 && { echo "$c"; break; }; done)";
-if [ -n "$NODE" ]; then
-"$NODE" "$SKILL_DIR/scripts/context.mjs" || echo "context script failed; continue with the skill's normal behavior";
-else
-echo "no Node runtime; continue with the skill's normal behavior";
-fi
-```
-
 ## Input and Mode
 
 - Require one readable document path. Missing path: ask in interactive mode; in non-interactive mode return the `Non-converged` envelope with `input: missing_document_path`, `loop_protocol: not_run`, and `ce-doc-review: not_run`.

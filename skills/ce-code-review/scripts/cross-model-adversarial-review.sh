@@ -342,8 +342,12 @@ fi
 if [ "${1:-}" = "--emit-route-receipt" ]; then
   route="${2:-}"
   case "$route" in codex|claude|grok-cli|grok-cursor|cursor|composer) ;; *) echo "unknown route '$route'" >&2; exit 2 ;; esac
-  printf '{"route":"%s","target":"%s","harness":"%s","model_requested":"%s","effort_requested":"%s","receipt_supported":%s}\n' \
-    "$route" "$(route_target "$route")" "$(route_harness "$route")" "$(route_model "$route")" "$(route_effort "$route")" "$(route_receipt_supported "$route")"
+  validate_model_override "$route" 2>/dev/null || { echo "model override '${CROSS_MODEL_MODEL_OVERRIDE:-}' not compatible with route '$route'" >&2; exit 2; }
+  validate_effort_override "$route" 2>/dev/null || { echo "effort override '${CROSS_MODEL_EFFORT_OVERRIDE:-}' not compatible with route '$route'" >&2; exit 2; }
+  jq -n -c --arg route "$route" --arg target "$(route_target "$route")" \
+    --arg harness "$(route_harness "$route")" --arg model "$(route_model "$route")" \
+    --arg effort "$(route_effort "$route")" --argjson receipt "$(route_receipt_supported "$route")" \
+    '{route:$route,target:$target,harness:$harness,model_requested:$model,effort_requested:$effort,receipt_supported:$receipt}'
   exit 0
 fi
 
@@ -1152,18 +1156,6 @@ attempt_route() {
     grok-cursor|composer)  note="$(route_model "$route")" ;;
     cursor)                note="auto (serving model unverified)" ;;
   esac
-  if ! validate_retry_contract "$provider" "$route"; then
-    log "retry contract invalid: scope, route, model, effort, base, or hard cap changed; skipping egress"
-    RUN_SUCCEEDED=false
-    ATTEMPT_TERMINAL_REASON="invalid_retry_contract"
-    return 0
-  fi
-  if ! claim_retry_attempt "$provider"; then
-    log "retry contract invalid: retry already attempted for provider '$provider'; skipping egress"
-    RUN_SUCCEEDED=false
-    ATTEMPT_TERMINAL_REASON="invalid_retry_contract"
-    return 0
-  fi
   log "peer run: provider=$provider route=$route model=$note lens=adversarial read-only in-tree (idle ${IDLE_SECS}s / attempt hard ${attempt_hard}s); reviewed code/diff may egress to this provider"
   case "$route" in
     codex)
@@ -1255,12 +1247,26 @@ run_provider() {
   case "$provider_budget" in
     ''|0*|*[!0-9]*) log "peer hard budget must be a positive integer; skipping"; rm -f "$OUT"; return 0 ;;
   esac
+  if ! validate_retry_contract "$provider" "$primary"; then
+    log "retry contract invalid: scope, route, model, effort, base, or hard cap changed; skipping egress"
+    RUN_SUCCEEDED=false
+    ATTEMPT_TERMINAL_REASON="invalid_retry_contract"
+    rm -f "$OUT"
+    return 0
+  fi
+  if ! claim_retry_attempt "$provider"; then
+    log "retry contract invalid: retry already attempted for provider '$provider'; skipping egress"
+    RUN_SUCCEEDED=false
+    ATTEMPT_TERMINAL_REASON="invalid_retry_contract"
+    rm -f "$OUT"
+    return 0
+  fi
   provider_deadline=$(( $(date +%s) + provider_budget ))
   ATTEMPT_HARD_SECS="$provider_budget"
   ACTIVE_PROVIDER="$provider"
   ACTIVE_ROUTE="$primary"
   attempt_route "$provider" "$primary"
-  if [ ! -s "$RAW_OUT" ] && provider_overloaded; then
+  if { [ "$ATTEMPT_TERMINAL_REASON" = "execution_failure" ] || [ "$ATTEMPT_TERMINAL_REASON" = "completed" ]; } && [ ! -s "$RAW_OUT" ] && provider_overloaded; then
     remaining=$(( provider_deadline - $(date +%s) ))
     if [ "$remaining" -le "$TRANSIENT_RETRY_DELAY_SECS" ]; then
       log "provider overload 529; shared peer budget spent, not retrying"

@@ -12,20 +12,6 @@ Converge the current local branch through canonical review waves and narrowly au
 
 **REQUIRED SUB-SKILL:** Invoke `ce-code-review` through the host's callable skill mechanism for every global review wave. It is the sole review engine. Do not copy, paraphrase, reconstruct, or partially imitate its reviewer selection, dispatch, cross-model routing, synthesis, confidence gates, validation, severity, grouping, or action routing.
 
-## Setup
-
-Run this once at the start of this invocation, before any sub-skill or subagent dispatch, and follow the directives it prints except where they conflict with this skill's fail-closed interaction rules. Run the fence exactly as written as its own command: do not pipe, filter, truncate, or bundle it. Its output opens with `=== skill context` and ends with `CE_CONTEXT_END`; if exactly one marker is present, rerun the fence verbatim once. Otherwise never rerun it in the same invocation.
-
-```bash
-SKILL_DIR="<absolute path of the directory containing the SKILL.md you just read>";
-NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >/dev/null 2>&1 && { echo "$c"; break; }; done)";
-if [ -n "$NODE" ]; then
-"$NODE" "$SKILL_DIR/scripts/context.mjs" || echo "context script failed; continue with the skill's normal behavior";
-else
-echo "no Node runtime; continue with the skill's normal behavior";
-fi
-```
-
 ## Input and Preflight
 
 - Operate only on the **current local branch** and its current working tree. Accept optional `base:<ref>`, optional `plan:<path>`, and optional `max-work-units:N`.

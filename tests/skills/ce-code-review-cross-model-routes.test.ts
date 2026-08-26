@@ -183,6 +183,7 @@ function run(
   runDir: string,
   env: NodeJS.ProcessEnv = process.env,
   cwd = dirtyFixtureRepo(), // a throwaway repo — the script needs git, not this checkout
+  options: { autoScope?: boolean } = {},
 ) {
   const effectiveEnv = { ...env }
   if (!("CROSS_MODEL_DRY_RUN" in effectiveEnv) && !("CROSS_MODEL_FIXED_ROUTE" in effectiveEnv)) {
@@ -197,7 +198,7 @@ function run(
       : target
   }
   let autoScopeFiles = new Set<string>()
-  if (!("CROSS_MODEL_SCOPE_FILE" in effectiveEnv) && existsSync(runDir)) {
+  if (options.autoScope !== false && !("CROSS_MODEL_SCOPE_FILE" in effectiveEnv) && existsSync(runDir)) {
     const scope = prepareScope({
       coverage_mode: "normal",
       intent: "Review the hermetic fixture change.",
@@ -317,17 +318,21 @@ cat > "${promptPath}"
 printf '%s' '{"structured_output":{"reviewer":"adversarial","findings":[]}}'
 `)
     const repo = dirtyFixtureRepo()
-    writeFileSync(path.join(repo, "unselected.md"), "private change\n")
-    const runDir = makeRunDir()
-    const scope = prepareScope({
-      coverage_mode: "normal",
-      intent: "Review only the selected fixture file.",
-      divisions: [{ id: "selected", question: "Can reviewed.md regress?", paths: ["reviewed.md"], exclusions: ["unselected.md"] }],
-    }, runDir)
-    run(["codex", "claude", "HEAD", runDir], runDir, { ...env, CROSS_MODEL_SCOPE_FILE: scope.scopePath })
-    const prompt = readFileSync(promptPath, "utf8")
-    expect(prompt).toContain("reviewed.md")
-    expect(prompt).not.toContain("private change")
+    try {
+      writeFileSync(path.join(repo, "unselected.md"), "private change\n")
+      const runDir = makeRunDir()
+      const scope = prepareScope({
+        coverage_mode: "normal",
+        intent: "Review only the selected fixture file.",
+        divisions: [{ id: "selected", question: "Can reviewed.md regress?", paths: ["reviewed.md"], exclusions: ["unselected.md"] }],
+      }, runDir)
+      run(["codex", "claude", "HEAD", runDir], runDir, { ...env, CROSS_MODEL_SCOPE_FILE: scope.scopePath })
+      const prompt = readFileSync(promptPath, "utf8")
+      expect(prompt).toContain("reviewed.md")
+      expect(prompt).not.toContain("private change")
+    } finally {
+      writeFileSync(path.join(repo, "unselected.md"), "baseline private\n")
+    }
   })
 
 
@@ -551,21 +556,25 @@ cat > "${promptPath}"
 printf '%s' '{"structured_output":{"reviewer":"adversarial","findings":[]}}'
 `)
     const repo = dirtyFixtureRepo()
-    writeFileSync(path.join(repo, "unselected.md"), "oversized private change\n")
-    const runDir = makeRunDir()
-    const scope = prepareScope({
-      coverage_mode: "oversized",
-      intent: "Keep oversized peer context scoped.",
-      divisions: [{ id: "selected", question: "Can reviewed.md regress?", paths: ["reviewed.md"], exclusions: ["unselected.md"] }],
-    }, runDir)
-    const result = run(["claude", "cursor", "HEAD", runDir], runDir, {
-      ...env,
-      CROSS_MODEL_INLINE_MAX_TOKENS: "1",
-      CROSS_MODEL_SCOPE_FILE: scope.scopePath,
-    }, repo)
-    expect(result.stderr).not.toContain("cannot remove full diff")
-    const prompt = readFileSync(promptPath, "utf8")
-    expect(prompt).not.toContain("oversized private change")
+    try {
+      writeFileSync(path.join(repo, "unselected.md"), "oversized private change\n")
+      const runDir = makeRunDir()
+      const scope = prepareScope({
+        coverage_mode: "oversized",
+        intent: "Keep oversized peer context scoped.",
+        divisions: [{ id: "selected", question: "Can reviewed.md regress?", paths: ["reviewed.md"], exclusions: ["unselected.md"] }],
+      }, runDir)
+      const result = run(["claude", "cursor", "HEAD", runDir], runDir, {
+        ...env,
+        CROSS_MODEL_INLINE_MAX_TOKENS: "1",
+        CROSS_MODEL_SCOPE_FILE: scope.scopePath,
+      }, repo)
+      expect(result.stderr).not.toContain("cannot remove full diff")
+      const prompt = readFileSync(promptPath, "utf8")
+      expect(prompt).not.toContain("oversized private change")
+    } finally {
+      writeFileSync(path.join(repo, "unselected.md"), "baseline private\n")
+    }
   })
 
 
@@ -718,7 +727,7 @@ printf '%s' '{"structured_output":{"reviewer":"adversarial","findings":[],"resid
     const r = run(["codex", "claude", "HEAD~1", runDir], runDir, {
       ...env,
       CROSS_MODEL_INLINE_MAX_TOKENS: "1",
-    })
+    }, dirtyFixtureRepo(), { autoScope: false })
 
     expect(existsSync(invoked)).toBe(false)
     expect(r.files).not.toContain("adversarial-claude.json")
@@ -879,6 +888,122 @@ done
       expect(JSON.parse(r.stdout)).toEqual({ route, target, harness, model_requested: model, effort_requested: effort, receipt_supported: receipt })
     }
   })
+
+  test("route receipt rejects overrides that live dispatch rejects", () => {
+    for (const [route, override] of [
+      ["codex", { CROSS_MODEL_EFFORT_OVERRIDE: "max" }],
+      ["claude", { CROSS_MODEL_MODEL_OVERRIDE_TARGET: "claude", CROSS_MODEL_MODEL_OVERRIDE: "gpt-5.6-luna" }],
+    ] as const) {
+      const receipt = spawnSync("bash", [SCRIPT, "--emit-route-receipt", route], {
+        encoding: "utf8",
+        env: { ...process.env, ...override },
+      })
+      expect(receipt.status).toBe(2)
+      expect(receipt.stdout).toBe("")
+      expect(receipt.stderr).toMatch(/override.*not compatible/i)
+    }
+  })
+
+  test("route receipt JSON-encodes compatible override values", () => {
+    const receipt = spawnSync("bash", [SCRIPT, "--emit-route-receipt", "claude"], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        CROSS_MODEL_MODEL_OVERRIDE_TARGET: "claude",
+        CROSS_MODEL_MODEL_OVERRIDE: 'claude-x"y\\z',
+      },
+    })
+
+    expect(receipt.status, receipt.stderr).toBe(0)
+    expect(JSON.parse(receipt.stdout).model_requested).toBe('claude-x"y\\z')
+  })
+
+  test("narrowed retry retains its internal exact-529 recovery", () => {
+    const counter = path.join(mkTempRoot("xmodel-cr-retry-529-counter-"), "count")
+    const body = `#!/bin/sh
+cat >/dev/null
+n=0
+[ ! -f "$COUNTER" ] || n="$(cat "$COUNTER")"
+n=$((n + 1))
+printf '%s' "$n" > "$COUNTER"
+if [ "$n" -eq 1 ]; then
+  printf '%s' '{"error":{"message":"API Error: 529 Overloaded"}}'
+  exit 1
+fi
+printf '%s' '{"structured_output":{"reviewer":"adversarial","findings":[],"residual_risks":[],"testing_gaps":[]}}'
+`
+    const { env } = sandbox(["claude"], body)
+    const runDir = makeRunDir()
+    const initial = prepareScope({
+      coverage_mode: "normal",
+      intent: "Protect retry recovery.",
+      divisions: [{ id: "review", question: "Can retry recovery fail?", paths: ["reviewed.md"], exclusions: ["unselected.md"] }],
+    }, runDir)
+    expect(initial.status, initial.stderr).toBe(0)
+    const progressPath = path.join(runDir, "adversarial-claude-progress.json")
+    writeFileSync(progressPath, JSON.stringify({
+      version: 1,
+      usable_review_output: false,
+      terminal_reason: "productive_scope_timeout",
+      attempt_label: "initial",
+      retry_count: 0,
+      elapsed_secs: 10,
+      last_activity_age_secs: 1,
+      provider: "claude",
+      route: "claude",
+      requested_model: "claude-opus-5",
+      effort: "high",
+      base_ref: "HEAD",
+      hard_cap_secs: 10,
+      scope_digest: JSON.parse(readFileSync(initial.scopePath, "utf8")).scope_digest,
+    }))
+    const retry = prepareScope({
+      coverage_mode: "normal",
+      intent: "Protect retry recovery.",
+      divisions: [{ id: "review", question: "Can retry recovery fail?", focus: "Can exact-529 recovery run inside the retry?", paths: ["reviewed.md"], exclusions: ["unselected.md"] }],
+    }, runDir, { retry: true, parent: initial.scopePath })
+    expect(retry.status, retry.stderr).toBe(0)
+
+    const result = run(["codex", "claude", "HEAD", runDir], runDir, {
+      ...env,
+      COUNTER: counter,
+      CROSS_MODEL_SCOPE_FILE: retry.scopePath,
+      CROSS_MODEL_ATTEMPT_LABEL: "retry",
+      CROSS_MODEL_RETRY_PROGRESS_FILE: progressPath,
+      CROSS_MODEL_HARD_SECS: "10",
+      CROSS_MODEL_TRANSIENT_RETRY_DELAY_SECS: "0",
+    })
+
+    expect(readFileSync(counter, "utf8")).toBe("2")
+    expect(result.files).toContain("adversarial-claude.json")
+    expect(result.stderr).toContain("provider overload 529; retrying same route once")
+  })
+
+  test("timeout diagnostics containing exact 529 do not retry unchanged scope", () => {
+    const counter = path.join(mkTempRoot("xmodel-cr-timeout-529-counter-"), "count")
+    const { env } = sandbox(["claude"], `#!/bin/sh
+cat >/dev/null
+n=0
+[ ! -f "$COUNTER" ] || n="$(cat "$COUNTER")"
+n=$((n + 1))
+printf '%s' "$n" > "$COUNTER"
+printf '%s' 'API Error: 529 Overloaded' >&2
+sleep 5
+`)
+    const runDir = makeRunDir()
+    const result = run(["codex", "claude", "HEAD", runDir], runDir, {
+      ...env,
+      COUNTER: counter,
+      CROSS_MODEL_HARD_SECS: "1",
+      CROSS_MODEL_IDLE_SECS: "30",
+      CROSS_MODEL_TRANSIENT_RETRY_DELAY_SECS: "0",
+    })
+
+    expect(readFileSync(counter, "utf8")).toBe("1")
+    const progress = JSON.parse(readFileSync(path.join(runDir, "adversarial-claude-progress.json"), "utf8"))
+    expect(progress.terminal_reason).toBe("hard_timeout")
+    expect(result.stderr).not.toContain("retrying same route once")
+  }, 10_000)
 
   test("retry egress requires produced evidence, same tuple, narrowed prompt, and one attempt", () => {
     const marker = path.join(mkTempRoot("xmodel-cr-retry-marker-"), "called")
@@ -2600,13 +2725,15 @@ describe("cross-model provider kernel parity (code-review vs doc-review)", () =>
   })
 
   test("provider-overload retry bounds stay present in both review workers", () => {
-    for (const worker of [SCRIPT, DOC_SCRIPT]) {
-      const src = readFileSync(worker, "utf8")
+    const codeSrc = readFileSync(SCRIPT, "utf8")
+    const docSrc = readFileSync(DOC_SCRIPT, "utf8")
+    for (const src of [codeSrc, docSrc]) {
       expect(src).toContain("provider_deadline=$(( $(date +%s) + provider_budget ))")
       expect(src).toContain('ATTEMPT_HARD_SECS="$remaining"')
-      expect(src).toContain('if [ ! -s "$RAW_OUT" ] && provider_overloaded; then')
       expect(src).not.toContain('while [ ! -s "$RAW_OUT" ] && provider_overloaded; do')
     }
+    expect(codeSrc).toMatch(/if \{ \[ "\$ATTEMPT_TERMINAL_REASON" = "execution_failure" \] \|\| \[ "\$ATTEMPT_TERMINAL_REASON" = "completed" \]; \} && \[ ! -s "\$RAW_OUT" \] && provider_overloaded; then/)
+    expect(docSrc).toContain('if [ ! -s "$RAW_OUT" ] && provider_overloaded; then')
   })
 })
 

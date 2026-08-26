@@ -813,12 +813,19 @@ describe("ce-doc-review contract", () => {
     expect(synthesis).toContain("reviewed_fingerprint: sha256:")
     expect(synthesis).toContain("result_fingerprint: sha256:")
     expect(synthesis).toContain("selected_reviewers:")
+    expect(synthesis).toContain("required_reviewers:")
     expect(synthesis).toContain("completed_reviewers:")
     expect(synthesis).toContain("failed_reviewers:")
     expect(synthesis).toContain("document_changing_fixes:")
-    expect(synthesis).toContain("terminal_status: complete")
+    expect(synthesis).toContain("terminal_status: <complete | degraded | failed>")
     expect(synthesis).toContain("final materialized roster")
     expect(synthesis).toContain("absent from that list in `failed_reviewers`")
+
+    expect(synthesis).toContain("`complete` means every required reviewer completed")
+    expect(synthesis).toContain("selected optional failures do not affect terminal status")
+    expect(synthesis).toContain("`degraded` means at least one usable reviewer return exists but a required reviewer failed")
+    expect(synthesis).toContain("`failed` means no reviewer produced a usable return")
+    expect(synthesis).toContain("terminal_status: <complete | degraded | failed>")
 
     // Terminal signal preserved for programmatic callers
     expect(synthesis).toContain("Review complete")
@@ -2062,13 +2069,15 @@ describe("ce-code-review productive timeout contract", () => {
 describe("ce-code-review agent receipt contract", () => {
   test("exposes reviewed state and canonical required reviewer coverage", async () => {
     const skill = await readRepoFile("skills/ce-code-review/SKILL.md")
+    const scope = await readRepoFile("skills/ce-code-review/references/scope.md")
     const finish = await readRepoFile("skills/ce-code-review/references/finish-review.md")
     const template = await readRepoFile("skills/ce-code-review/references/review-output-template.md")
-    expect(skill).toContain("baseRefOid")
-    expect(skill).toMatch(/--json[^\n]*baseRefOid[^\n]*headRefOid/)
-    expect(skill).toContain('"$NODE" "$SKILL_DIR/scripts/pr-scope.mjs"')
-    expect(skill).toMatch(/pr-remote[^\n]*merge base[^\n]*immutable PR base\/head OIDs[^\n]*before reviewer dispatch/i)
-    expect(skill).toMatch(/pr-remote[\s\S]{0,2600}fail[^\n]*before reviewer dispatch/i)
+    expect(skill).toContain("references/scope.md")
+    expect(scope).toContain("baseRefOid")
+    expect(scope).toMatch(/--json[^\n]*baseRefOid[^\n]*headRefOid/)
+    expect(scope).toContain('"$NODE" "$SKILL_DIR/scripts/pr-scope.mjs"')
+    expect(scope).toMatch(/pr-remote[^\n]*merge base[^\n]*immutable PR base\/head OIDs[^\n]*before reviewer dispatch/i)
+    expect(scope).toMatch(/pr-remote[\s\S]{0,2600}fail[^\n]*before reviewer dispatch/i)
     expect(finish).toMatch(/pr-remote[^\n]*computed merge base[^\n]*Stage 1/i)
     expect(finish).not.toMatch(/use immutable PR metadata `baseRefOid`/i)
     const receiptFence = [...finish.matchAll(/```bash\n([\s\S]*?)\n```/g)]
@@ -2093,15 +2102,12 @@ describe("ce-code-review agent receipt contract", () => {
       "failed_reviewers",
       "terminal_status",
     ]) {
-      expect(skill).toContain(field)
       expect(finish).toContain(field)
     }
 
-    for (const contract of [skill, finish]) {
-      expect(contract).toMatch(/selected_reviewers[\s\S]{0,500}canonical final roster/i)
-      expect(contract).toMatch(/optional cross-model peer[\s\S]{0,240}(?:remains optional|is excluded)/i)
-    }
-    for (const contract of [skill, finish]) {
+    expect(finish).toMatch(/selected_reviewers[\s\S]{0,500}terminal materialized roster/i)
+    expect(finish).toMatch(/cross-model peers[\s\S]{0,240}remain optional/i)
+    for (const contract of [finish]) {
       expect(contract).toContain(
         "Top-level `status` and `review_receipt.terminal_status` must agree",
       )
@@ -2262,10 +2268,10 @@ describe("ce-code-review PR scope helper", () => {
   })
 
   test("documents one flatten-safe argv invocation and consumes its JSON contract", async () => {
-    const skill = await readRepoFile("skills/ce-code-review/SKILL.md")
-    const stage = skill.slice(
-      skill.indexOf("### Stage 1: Determine scope"),
-      skill.indexOf("### Stage 1b: Compute scope signals"),
+    const scope = await readRepoFile("skills/ce-code-review/references/scope.md")
+    const stage = scope.slice(
+      scope.indexOf("### Stage 1: Determine scope"),
+      scope.indexOf("### Stage 1b: Compute scope signals"),
     )
     const helperBlocks = [...stage.matchAll(/```bash\n([\s\S]*?pr-scope\.mjs[\s\S]*?)\n```/g)]
 
@@ -2286,7 +2292,9 @@ describe("ce-code-review PR scope helper", () => {
     expect(stage).toMatch(/load[^\n]*JSON[^\n]*base_oid_ref[^\n]*head_oid_ref[^\n]*base_sha[^\n]*head_sha/i)
     expect(stage).toMatch(/PR_BASE_REF[^\n]*base_sha/)
     expect(stage).toMatch(/PR_HEAD_REF[^\n]*head_oid_ref/)
-    expect(stage).toMatch(/gh pr diff[^\n]*canonical/i)
+    expect(stage).toMatch(/git diff --name-only[^\n]*PR_BASE_REF[^\n]*PR_HEAD_REF/i)
+    expect(stage).toMatch(/git diff -U10[^\n]*PR_BASE_REF[^\n]*PR_HEAD_REF/i)
+    expect(stage).toMatch(/do not call `gh pr diff`[^\n]*immutable source refs/i)
     expect(stage).toMatch(/fail[^\n]*before reviewer dispatch/i)
   })
 })

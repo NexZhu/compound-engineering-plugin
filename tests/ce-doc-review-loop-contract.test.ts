@@ -239,14 +239,14 @@ describe("ce-doc-review-loop contract", () => {
 
     expect(pass1).toContain("**Integrity failure**")
     expect(pass1).toContain("**Coverage gap**")
-    // Untrusted bytes must never reach the product path.
-    expect(pass1).toMatch(/Integrity failure[\s\S]{0,400}never touch the product path/)
-    // The partition must not swallow optional peers, whose failure is report-only.
+    expect(pass1).toMatch(/Integrity failure[\s\S]{0,700}never touch the product path/)
     expect(pass1).toContain("An optional cross-model peer failure is neither")
-    // Enumerating failure modes missed "selected but never reported at all".
-    expect(pass1).toContain("absent from `completed_reviewers`")
-    // A committed wave can still be unclean.
-    expect(pass1).toMatch(/Coverage gap[\s\S]{0,400}never let it satisfy the final gate/)
+    expect(pass1).toMatch(/Coverage gap[^\n]*structurally valid `degraded` receipt/i)
+    expect(pass1).toMatch(/at least one reviewer completed[^\n]*required reviewer/i)
+    expect(pass1).toMatch(/Coverage gap[\s\S]{0,700}never let it satisfy the final gate/)
+    expect(pass1).toMatch(/structurally valid `failed` receipt[^\n]*no usable reviewer return/i)
+    expect(pass1).not.toMatch(/non-`complete` terminal status/)
+    expect(pass1).toMatch(/optional cross-model peer failure[^\n]*report-only/i)
   })
 
   test("generated zh-CN views do not drift from the source", async () => {

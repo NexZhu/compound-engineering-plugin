@@ -546,7 +546,8 @@ describe("ce-code-review contract", () => {
     expect(content).toMatch(/until every.*successful.*launch.*terminal outcome/i)
     expect(content).toMatch(/terminal.*tool error.*malformed.*failed reviewer/i)
     expect(content).toMatch(/no reliable blocking collection/i)
-    expect(content).toMatch(/["`]status["`]\s*:\s*["`]failed["`]/i)
+    expect(content).toMatch(/post-dispatch[\s\S]{0,300}review_receipt/i)
+    expect(content).toMatch(/minimal[\s\S]{0,180}pre-dispatch/i)
     expect(skill).toMatch(/persisted peer.*cleanup.*before.*failure result/i)
     expect(content).toMatch(/persisted peer.*owning cleanup.*before.*failure/i)
     expect(crossModel).toMatch(/every persisted job id.*terminal.*job directory.*deleted.*before.*returns/i)
@@ -969,7 +970,7 @@ describe("ce-code-review contract", () => {
     expect(skill).not.toContain("ce-data-migrations-reviewer")
   })
 
-  test("PR mode uses gh pr diff without checkout; branch/standalone fail closed on missing base", async () => {
+  test("PR mode uses immutable fetched refs without checkout; branch/standalone fail closed on missing base", async () => {
     const content = await readCodeReviewRuntimeContract()
 
     // No scope path should fall back to `git diff HEAD` or `git diff --cached` — those only
@@ -978,9 +979,10 @@ describe("ce-code-review contract", () => {
     expect(content).not.toContain("git diff -U10 HEAD")
     expect(content).not.toContain("git diff --cached")
 
-    // PR mode uses remote diff API, not checkout
-    expect(content).toContain("gh pr diff")
-    expect(content).toMatch(/Do not fall back to checkout/i)
+    // PR mode binds both source inspection and the diff to immutable fetched endpoints.
+    expect(content).toMatch(/git diff --name-only[^\n]*PR_BASE_REF[^\n]*PR_HEAD_REF/i)
+    expect(content).toMatch(/git diff -U10[^\n]*PR_BASE_REF[^\n]*PR_HEAD_REF/i)
+    expect(content).toMatch(/Never fall back to[^\n]*unrelated checkout/i)
 
     // Branch and standalone modes must stop when no base can be resolved
     const stopGuardMatches = content.match(/Do not fall back to `git diff HEAD`/g)
@@ -1384,10 +1386,9 @@ describe("cross-model peer skip legibility", () => {
         expect(referenceSrc).not.toContain("peer skip class:")
         expect(referenceSrc).toMatch(/did-not-run fallback/i)
         expect(referenceSrc).toMatch(/Judge the full diagnostic/i)
-        expect(referenceSrc).toMatch(/never silently continue to another recipient/i)
-        expect(referenceSrc).toMatch(/explicit user-stated preference/i)
+        expect(referenceSrc).toMatch(/Never switch to another external recipient after a job started/i)
         expect(referenceSrc).toContain("in-process `adversarial-reviewer`")
-        expect(referenceSrc).toMatch(/max-turn exhaustion:[^\n]*in-process `adversarial-reviewer`/i)
+        expect(referenceSrc).toMatch(/Max-turn exhaustion:[^\n]*did-not-run fallback/i)
       } else {
         expect(referenceSrc).toMatch(/more than once in this session/i)
       }
@@ -1407,33 +1408,32 @@ describe("cross-model peer skip legibility", () => {
     )
 
     expect(skill).toMatch(/did-not-run fallback/)
-    expect(dispatch).toMatch(/did-not-run fallback/)
-    expect(reference).toMatch(
-      /another attested-different installed\+allowlisted target remains/i,
-    )
-    expect(reference).toMatch(/announce that new recipient and start a new job/i)
-    expect(reference).toMatch(/Wait for it with the remaining shared deadline/i)
-    expect(reference).toMatch(/do not start a third peer/i)
-    expect(reference).toMatch(
-      /Otherwise \(explicit recipient, or no other eligible peer\)/i,
-    )
+    expect(dispatch).toMatch(/Post-start peer recovery is owned entirely by `references\/cross-model-review\.md`/i)
+    expect(reference).toMatch(/Never switch to another external recipient after a job started/i)
+    expect(reference).toMatch(/started peer[^\n]*remains[^\n]*optional[^\n]*failed/i)
+    expect(reference).toMatch(/Restore the in-process `adversarial-reviewer` as selected and required/i)
     expect(reference).toMatch(/Any authentication-shaped failure: the peer did not review/i)
     expect(reference).toContain("Attribution changes the explanation, not coverage")
-    expect(reference).toMatch(/Did-not-run fallback.*first no-review outcome/i)
-    expect(dispatch).toMatch(/owning fold-in rules/i)
+    expect(reference).toMatch(/Did-not-run fallback:[^\n]*started peer/i)
+    expect(reference).toMatch(/Did-not-run fallback:[^\n]*any started peer[^\n]*no usable terminal review/i)
+    expect(reference).toMatch(/Failure classification[^\n]*reason[^\n]*not whether[^\n]*coverage is restored/i)
     expect(routing).toMatch(/owning fold-in rules/i)
     expect(dispatch).not.toMatch(/execution-context auth/i)
     expect(routing).not.toMatch(/execution-context auth/i)
   })
 
-  test("code review exclusivity pointers allow in-process restore after a failed same-route rate-limit retry", async () => {
+  test("code review exclusivity pointers restore local coverage after any started-peer no-review", async () => {
     const skill = await readCodeReviewRuntimeContract()
     const dispatch = await readRepoFile(
       "skills/ce-code-review/references/dispatch-reviewers.md",
     )
 
-    expect(skill).toMatch(/failed same-route rate-limit retry/)
-    expect(dispatch).toMatch(/failed same-route rate-limit retry/)
+    for (const contract of [skill, dispatch]) {
+      expect(contract).toMatch(/any started peer[^\n]*no usable terminal review/i)
+      expect(contract).toMatch(/adversarial-reviewer[^\n]*selected and required/i)
+    }
+    expect(dispatch).not.toMatch(/never triggers an ordinary late in-process twin/i)
+    expect(dispatch).not.toMatch(/quota\/auth no-review|failed same-route rate-limit retry/i)
   })
 
   // Authentication is actionable only after the provider-capable boundary is
