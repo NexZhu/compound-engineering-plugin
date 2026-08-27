@@ -104,13 +104,13 @@ jobs:
       - name: Run tests
         run: bun run test
 
-  # Focused Windows gate for the skill scripts that reach for POSIX process and
-  # file primitives: peer-job-runner (#1243) and ce-babysit-pr's pr-snapshot
-  # (#1280). Not a full-suite matrix — POSIX lifecycle tests (fork/killpg/ps)
-  # stay on ubuntu-latest. This job runs the cross-platform fixtures under real
-  # win32, which is the only way to execute the msvcrt/ctypes branches at all:
-  # they are imported solely under sys.platform == "win32", so no amount of
-  # patching reaches them from Linux or Mac.
+  # Focused Windows gate for skill scripts that reach for platform-specific
+  # process and file primitives: peer-job-runner (#1243), ce-babysit-pr's
+  # pr-snapshot (#1280), and ce-doc-review's native artifact lock. Not a
+  # full-suite matrix — POSIX lifecycle tests (fork/killpg/ps) stay on
+  # ubuntu-latest. This job runs the cross-platform fixtures under real win32,
+  # which is the only way to execute msvcrt/ctypes branches imported solely on
+  # Windows; patching from Linux or macOS does not cover them.
   windows-native:
     runs-on: windows-latest
 
@@ -166,6 +166,9 @@ jobs:
 
       - name: Peer-job-runner parity
         run: bun test tests/peer-job-runner-parity.test.ts
+
+      - name: Plan-review artifact Windows lock
+        run: bun test tests/pipeline-review-contract.test.ts --test-name-pattern "plan review artifact helper ignores stale lock files and rejects held locks"
 
       - name: pr-snapshot platform primitives
         run: python tests/fixtures/pr-snapshot-platform.py

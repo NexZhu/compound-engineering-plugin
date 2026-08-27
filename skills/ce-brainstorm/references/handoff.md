@@ -84,12 +84,9 @@ re-scanning the repo. Do not print the closing summary first.
 
 **If user selects "Pressure-test the requirements":**
 
-Load the `ce-doc-review` skill, passing the unified plan path as the argument.
-When ce-doc-review returns "Review complete", return to the Phase 4 options
-and re-render the menu (the requirements may have changed, so re-evaluate
-`Resolve Before Planning`, the lfg software gate, and residual findings). If
-residual P0/P1 findings remain unaddressed, include the post-review nudge
-above the menu. Do not show the closing summary yet.
+Invoke the `ce-doc-review` skill, passing the unified plan path as the argument. If the host cannot invoke it, state that the pressure test did not run and return to Phase 4 without claiming completion.
+Transition contract (brainstorm_interactive): cannot_start=return_to_menu; persistence_failed=stop; complete_proceed=re_render; degraded_proceed=re_render; complete_exit=stop; degraded_exit=stop; review_failed_persisted=return_to_menu; malformed_started=return_to_menu
+After invocation starts, classify artifact-persistence failure first: surface the intended artifact path and helper error, then stop this handoff without re-rendering Phase 4 or offering planning, shipping, or another pressure test; the current review cycle must be durably appended before progression. Otherwise, normal continuation requires a parseable `complete` or `degraded` result, `terminal_action: proceed`, and the closing `Review complete` marker; return to the Phase 4 options and re-evaluate the menu because the requirements may have changed. A validated `terminal_action: exit` with `Review complete` ends the handoff without re-rendering Phase 4. A pre-dispatch intake failure, a successfully persisted markerless `failed` receipt, or a started invocation that ends without a parseable terminal receipt surfaces the intake error, named reviewer failures, or observed invocation execution error and returns to Phase 4 without representing the pressure test as complete. If residual P0/P1 findings remain unaddressed after a usable review, include the post-review nudge above the menu. Do not show the closing summary yet.
 
 **If user selects "Ship it autonomously with `lfg`":**
 

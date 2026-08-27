@@ -230,7 +230,7 @@ describe("ce-doc-review-loop contract", () => {
     expect(skill).toContain("copyable ce-doc-review handoff when the skill is unreachable or the invocation adapter fails")
     // Pre-Wave-0 exits have no slice and no unreachable skill; they need their own route.
     expect(skill).toContain("the corrected invocation when Input is not valid")
-    expect(skill).toContain("ce-doc-review: <complete, integrity_failure, skill_unreachable, invocation_adapter_error, or not_run>")
+    expect(skill).toContain("ce-doc-review: <complete, degraded, failed, integrity_failure, skill_unreachable, invocation_adapter_error, invocation_execution_failure, or not_run>")
   })
 
   test("separates integrity failures from coverage gaps", async () => {

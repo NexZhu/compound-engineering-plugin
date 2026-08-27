@@ -1,13 +1,34 @@
 # Getting the document, and classifying it
 
-- **Path provided:** read it, then proceed. If the read fails or the file is not on disk, apply the missing-document gate below instead of continuing.
-- **No path, interactive:** ask which document to review, or find the most recent under `<root>/plans/` with a file-search/glob tool.
+- **Path provided:** reject a basename ending `-review.md`, case-insensitively, before reading; review histories are outputs, never source content. Otherwise read the path, then run the remaining durable-artifact preflight below. If the read fails or the file is not on disk, apply the missing-document gate instead of continuing.
+- **No path, interactive:** resolve `<root>`, ask which document to review, or find the most recent source document under `<root>/plans/` with a file-search/glob tool. Exclude basenames ending `-review.md` case-insensitively; those files are review history, not plans.
 - **No path, non-interactive:** output "Review failed: non-interactive mode requires a document path. Expected arguments: mode:non-interactive <path>" and stop without dispatching reviewers.
 
 **Missing-document gate — verify before any dispatch.** Persona reviewers read from the filesystem and several run without Bash, so they cannot read git refs: a path that exists only on an unchecked-out branch wastes the entire persona team discovering they cannot proceed (issue #925). Confirm every resolved path is readable on disk before Phase 2. Location does not matter — an absolute path outside the checkout or a doc in another checkout reviews fine. If any path is unreadable, dispatch **no** personas:
 
 - **Interactive:** stop and name the missing path(s): "Document(s) not found on disk: <paths>. Check out the branch containing them, use a worktree, or provide corrected readable paths before retrying the review."
 - **Non-interactive:** output "Review failed: document(s) not found on disk: <paths>. Expected input: paths to readable files on disk; check out the branch containing them or provide corrected paths." and return without dispatching reviewers.
+
+### Durable-artifact preflight — before dispatch
+
+After the path-provided branch has rejected a basename ending `-review.md` case-insensitively before reading, use the same basename rejection for a no-path selection before its content is loaded. When mode detection accepted the exact internal `artifact:none` token, mark the readable source ineligible without helper discovery. For other readable paths, first determine whether the path can possibly be a repository plan: it must be Markdown or HTML, be inside a Git repository, and have a `plans` path component below that repository root. A path that fails that cheap candidacy gate is ineligible and proceeds with chat/envelope output only, without requiring Python.
+
+For a candidate repository plan, run the bundled resolver from this skill's directory with direct argv. Resolve a compatible Python command prefix by probing this authoritative ordered argv-prefix table, one candidate per shell-tool call:
+
+| Candidate | Command-prefix argv |
+|-----------|---------------------|
+| `python3` | `["python3"]` |
+| `python` | `["python"]` |
+| `py -3` | `["py", "-3"]` |
+
+For each row, append the version-probe arguments to the entire selected `<working-python-command-prefix>`: `-c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"`. Continue after any failure and retain every prefix argument for the helper invocation. Do not use POSIX shell loops, command substitution, `/dev/null`, or shell conditionals for interpreter discovery. If no compatible candidate works, fail intake before dispatch.
+
+```bash
+SKILL_DIR="<absolute path of the directory containing this skill's SKILL.md>";
+<working-python-command-prefix> "$SKILL_DIR/scripts/plan-review-artifact.py" resolve --source "<document-path>"
+```
+
+The resolver must return exactly one parseable JSON object. `eligible: true` requires non-empty matching `source_path`, `source_relative`, `repo_root`, `docs_root`, `plans_dir`, and `artifact_path` fields; write the complete receipt unchanged to a temporary JSON file for Phase 4. `eligible: false` requires a non-empty reason and no artifact path, then the review proceeds with chat/envelope output only. A non-zero exit, missing output, malformed JSON, or semantically invalid receipt is a pre-dispatch intake failure: dispatch no reviewers and surface the error. Never reinterpret an invalid resolver response as chat-only ineligibility. In particular, an invalid qualifying `docs_root`, unreadable candidate source, or existing target that is not this source's review history fails here before persona dispatch.
 
 ### Classify Document Type
 

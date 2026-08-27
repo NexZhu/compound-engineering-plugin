@@ -1,10 +1,90 @@
-import { lstat, mkdtemp, readFile, rm, stat, symlink, writeFile } from "fs/promises"
+import { chmod, lstat, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile, mkdir } from "fs/promises"
+import { spawn, spawnSync } from "child_process"
 import os from "os"
 import path from "path"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test, setDefaultTimeout } from "bun:test"
+import { parseReviewTransitionContract } from "./helpers/interactive-review-outcome"
+setDefaultTimeout(30_000)
 
 async function readRepoFile(relativePath: string): Promise<string> {
   return readFile(path.join(process.cwd(), relativePath), "utf8")
+}
+
+function parsePythonCommandPrefixTable(content: string): Array<{ candidate: string; argv: string[] }> {
+  const tableRows = content.split("\n").filter((line) => /^\| `/.test(line))
+  const rows = tableRows.map((line) => {
+    const match = line.match(/^\| `([^`]+)` \| `(\[[^`]+\])` \|$/)
+    if (!match) throw new Error(`malformed Python command prefix row: ${line}`)
+    const argv = JSON.parse(match[2])
+    if (!Array.isArray(argv) || argv.length === 0 || argv.some((part) => typeof part !== "string" || part.length === 0)) {
+      throw new Error(`malformed Python command prefix row: ${line}`)
+    }
+    return { candidate: match[1], argv }
+  })
+  if (new Set(rows.map(({ candidate }) => candidate)).size !== rows.length) {
+    throw new Error("duplicate Python command prefix row")
+  }
+  return rows
+}
+
+const PLAN_REVIEW_ARTIFACT_SCRIPT = path.join(
+  process.cwd(),
+  "skills/ce-doc-review/scripts/plan-review-artifact.py",
+)
+const PYTHON_CANDIDATES = [
+  { command: "python3", prefixArgs: [] as string[] },
+  { command: "python", prefixArgs: [] as string[] },
+  { command: "py", prefixArgs: ["-3"] },
+]
+const PYTHON = PYTHON_CANDIDATES.find(({ command, prefixArgs }) =>
+  spawnSync(command, [...prefixArgs, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"], { encoding: "utf8" }).status === 0
+)
+if (!PYTHON) throw new Error("no compatible Python 3.9+ interpreter on PATH")
+
+function runPlanReviewArtifact(
+  cwd: string,
+  args: string[],
+  env?: Record<string, string>,
+): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync(PYTHON!.command, [...PYTHON!.prefixArgs, PLAN_REVIEW_ARTIFACT_SCRIPT, ...args], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  })
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+}
+
+async function writePlanReviewReceipt(
+  repo: string,
+  source: string,
+  name = "intake-receipt.json",
+): Promise<{ path: string; receipt: Record<string, unknown> }> {
+  const resolved = runPlanReviewArtifact(repo, ["resolve", "--source", source])
+  expect(resolved.status, resolved.stderr).toBe(0)
+  const receipt = JSON.parse(resolved.stdout)
+  const receiptPath = path.join(repo, name)
+  await writeFile(receiptPath, JSON.stringify(receipt))
+  return { path: receiptPath, receipt }
+}
+
+function expectAppendReceipt(
+  stdout: string,
+  expected: { status: "complete" | "degraded" | "failed"; cycleId: string; round: number; alreadyPersisted: boolean },
+  artifactBytes: Buffer,
+): void {
+  const receipt = JSON.parse(stdout)
+  expect(receipt).toMatchObject({
+    status: expected.status,
+    cycle_id: expected.cycleId,
+    round: expected.round,
+    already_persisted: expected.alreadyPersisted,
+  })
+  expect(receipt.artifact_sha256).toBe(Bun.CryptoHasher.hash("sha256", artifactBytes, "hex"))
+}
+
+function git(cwd: string, args: string[]): void {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" })
+  if (result.status !== 0) throw new Error(result.stderr)
 }
 
 function sliceSection(content: string, startAnchor: string, endAnchor: string): string {
@@ -211,7 +291,7 @@ describe("ce-brainstorm review contract", () => {
 
     // Phase 4 menu exposes a requirements-critique option as a first-class option and routes to ce-doc-review
     expect(handoff).toContain("**Pressure-test the requirements**")
-    expect(handoff).toContain("Load the `ce-doc-review` skill")
+    expect(handoff).toContain("Invoke the `ce-doc-review` skill")
 
     // Subsequent-round residual findings are surfaced as a prose nudge, not a separate menu option
     expect(handoff).toContain("Post-review nudge")
@@ -814,46 +894,930 @@ describe("ce-doc-review contract", () => {
     expect(synthesis).toContain("result_fingerprint: sha256:")
     expect(synthesis).toContain("selected_reviewers:")
     expect(synthesis).toContain("required_reviewers:")
+
+    expect(synthesis).toContain("When `terminal_status == failed`")
+    expect(synthesis).toContain("do not enter Phase 4 Apply, presentation, routing, or the unified Ready completion report")
+    expect(synthesis).toContain("Stop without `Review complete` or progression")
     expect(synthesis).toContain("completed_reviewers:")
     expect(synthesis).toContain("failed_reviewers:")
     expect(synthesis).toContain("document_changing_fixes:")
     expect(synthesis).toContain("terminal_status: <complete | degraded | failed>")
-    expect(synthesis).toContain("final materialized roster")
-    expect(synthesis).toContain("absent from that list in `failed_reviewers`")
+    expect(synthesis).toContain("Every Phase-2-selected local persona remains in `selected_reviewers` and `required_reviewers`")
 
     expect(synthesis).toContain("`complete` means every required reviewer completed")
     expect(synthesis).toContain("selected optional failures do not affect terminal status")
     expect(synthesis).toContain("`degraded` means at least one usable reviewer return exists but a required reviewer failed")
     expect(synthesis).toContain("`failed` means no reviewer produced a usable return")
     expect(synthesis).toContain("terminal_status: <complete | degraded | failed>")
+    const crossModel = await readRepoFile("skills/ce-doc-review/references/cross-model-review.md")
+    expect(synthesis).toContain("Every started reviewer has exactly one terminal outcome")
+    expect(synthesis).toContain("A gated optional peer route that never started is not selected")
+    expect(crossModel).toContain("Started without a usable artifact")
+    expect(crossModel).toContain("job recorded `done` whose output cannot be folded in")
+    expect(synthesis).toContain("failed, timed_out, died_without_result, malformed, or unparseable status")
 
     // Terminal signal preserved for programmatic callers
     expect(synthesis).toContain("Review complete")
   })
 
-  test("terminal question is three-option by default with label adaptation", async () => {
+  test("plan review artifact helper resolves configured roots and rejects review inputs", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "ce-doc-review-artifact-resolve-"))
+    try {
+      git(repo, ["init", "-q"])
+      await mkdir(path.join(repo, ".compound-engineering"), { recursive: true })
+      await writeFile(
+        path.join(repo, ".compound-engineering", "config.yaml"),
+        "docs_root: \"project-docs\" # artifact directory\n",
+      )
+      await mkdir(path.join(repo, "project-docs", "plans"), { recursive: true })
+      const markdown = path.join(repo, "project-docs", "plans", "checkout-plan.md")
+      const html = path.join(repo, "project-docs", "plans", "checkout-plan.html")
+      const outside = path.join(repo, "notes.md")
+      const unrelated = path.join(repo, "README.md")
+      const review = path.join(repo, "project-docs", "plans", "other-review.md")
+      await writeFile(markdown, "# Plan\n")
+      await writeFile(html, "<h1>Plan</h1>\n")
+      await writeFile(outside, "# Notes\n")
+      await writeFile(unrelated, "# Readme\n")
+      await writeFile(review, "# Review\n")
+
+      const markdownResult = runPlanReviewArtifact(repo, ["resolve", "--source", markdown])
+      expect(markdownResult.status, markdownResult.stderr).toBe(0)
+      const markdownReceipt = JSON.parse(markdownResult.stdout)
+      expect(markdownReceipt).toMatchObject({
+        eligible: true,
+        docs_root: "project-docs",
+      })
+      expect(path.basename(markdownReceipt.artifact_path)).toBe("checkout-plan-review.md")
+      expect(path.basename(markdownReceipt.plans_dir)).toBe("plans")
+      expect(path.basename(path.dirname(markdownReceipt.plans_dir))).toBe("project-docs")
+
+      const htmlResult = runPlanReviewArtifact(repo, ["resolve", "--source", html])
+      expect(JSON.parse(htmlResult.stdout).artifact_path).toBe(markdownReceipt.artifact_path)
+
+      const outsideResult = runPlanReviewArtifact(repo, ["resolve", "--source", outside])
+      expect(outsideResult.status, outsideResult.stderr).toBe(0)
+      expect(JSON.parse(outsideResult.stdout)).toMatchObject({ eligible: false, artifact_path: null })
+
+      const reviewResult = runPlanReviewArtifact(repo, ["resolve", "--source", review])
+      expect(reviewResult.status).toBe(2)
+      expect(reviewResult.stderr).toContain("review artifact cannot be reviewed as a plan source")
+
+      const legacyReview = path.join(repo, "docs", "plans", "legacy-review.md")
+      await mkdir(path.dirname(legacyReview), { recursive: true })
+      await writeFile(legacyReview, "# Legacy Review\n")
+      const legacyReviewResult = runPlanReviewArtifact(repo, ["resolve", "--source", legacyReview])
+      expect(legacyReviewResult.status).toBe(2)
+      expect(legacyReviewResult.stderr).toContain("review artifact cannot be reviewed as a plan source")
+
+      const uppercaseReview = path.join(repo, "project-docs", "plans", "uppercase-review.MD")
+      await writeFile(uppercaseReview, "# Review\n")
+      const uppercaseReviewResult = runPlanReviewArtifact(repo, ["resolve", "--source", uppercaseReview])
+      expect(uppercaseReviewResult.status).toBe(2)
+      expect(uppercaseReviewResult.stderr).toContain("review artifact cannot be reviewed as a plan source")
+
+      for (const invalidRoot of ["../outside", "a/b/../c"]) {
+        await writeFile(
+          path.join(repo, ".compound-engineering", "config.yaml"),
+          `docs_root: ${invalidRoot}\n`,
+        )
+        const unrelatedResult = runPlanReviewArtifact(repo, ["resolve", "--source", unrelated])
+        expect(unrelatedResult.status, unrelatedResult.stderr).toBe(0)
+        expect(JSON.parse(unrelatedResult.stdout)).toMatchObject({
+          eligible: false,
+          reason: "source cannot qualify as an artifact-root plan",
+        })
+
+        const invalidPlanResult = runPlanReviewArtifact(repo, ["resolve", "--source", markdown])
+        expect(invalidPlanResult.status).toBe(2)
+        expect(invalidPlanResult.stderr).toContain("invalid docs_root value")
+      }
+
+      if (process.platform !== "win32") {
+        await writeFile(path.join(repo, ".compound-engineering", "config.yaml"), "docs_root: project-docs\n")
+        const unreadableArtifact = String(markdownReceipt.artifact_path)
+        await writeFile(unreadableArtifact, "unreadable review\n")
+        await chmod(unreadableArtifact, 0o000)
+        try {
+          const unreadableResult = runPlanReviewArtifact(repo, ["resolve", "--source", markdown])
+          expect(unreadableResult.status).toBe(2)
+          expect(unreadableResult.stderr).toContain("plan review artifact operation failed")
+          expect(unreadableResult.stderr).not.toContain("Traceback")
+        } finally {
+          await chmod(unreadableArtifact, 0o600)
+        }
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
+
+  test("plan review artifact helper appends every completed cycle with summaries", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "ce-doc-review-artifact-append-"))
+    try {
+      git(repo, ["init", "-q"])
+      const plans = path.join(repo, "docs", "plans")
+      await mkdir(plans, { recursive: true })
+      const source = path.join(plans, "auth-plan.md")
+      const artifact = path.join(plans, "auth-plan-review.md")
+      const payloadOne = path.join(repo, "round-one.json")
+      const payloadTwo = path.join(repo, "round-two.json")
+      await writeFile(source, "# Plan\n", { mode: 0o600 })
+      const { path: receiptPath, receipt } = await writePlanReviewReceipt(repo, source)
+      const resultSha256 = Bun.CryptoHasher.hash("sha256", await readFile(source), "hex")
+      await writeFile(payloadOne, JSON.stringify({
+        cycle_id: "1".repeat(64),
+        date: "2026-08-25",
+        status: "degraded",
+        applied_changes: 1,
+        proposed_fixes: 2,
+        decisions: 1,
+        fyi_observations: 0,
+        coverage: "coherence complete; feasibility failed",
+        result_source_sha256: resultSha256,
+        details: "\n### Proposed fixes\n\n- Pending: add rollback evidence\n\n## Round 20 — quoted payload heading\n",
+      }))
+      await writeFile(payloadTwo, JSON.stringify({
+        cycle_id: "2".repeat(64),
+        date: "2026-08-26",
+        status: "failed",
+        applied_changes: 0,
+        proposed_fixes: 0,
+        decisions: 0,
+        fyi_observations: 0,
+        coverage: "no usable reviewer return",
+        result_source_sha256: resultSha256,
+        details: "",
+      }))
+
+      const first = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payloadOne])
+      expect(first.status, first.stderr).toBe(0)
+      const firstBytes = await readFile(artifact)
+      expectAppendReceipt(first.stdout, { status: "degraded", cycleId: "1".repeat(64), round: 1, alreadyPersisted: false }, firstBytes)
+      const firstText = firstBytes.toString("utf8")
+      expect(firstText).toContain("<!-- ce-doc-review-artifact: v2 source-stem=")
+      expect(firstText).toContain("<!-- ce-doc-review-cycle:")
+      expect(firstText).toContain("## Round 1 — 2026-08-25")
+      expect(firstText).toContain("### Summary")
+      if (process.platform !== "win32") {
+        expect((await stat(artifact)).mode & 0o777).toBe(0o600)
+      }
+
+      const retry = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payloadOne])
+      expect(retry.status, retry.stderr).toBe(0)
+      expectAppendReceipt(retry.stdout, { status: "degraded", cycleId: "1".repeat(64), round: 1, alreadyPersisted: true }, firstBytes)
+      expect(await readFile(artifact)).toEqual(firstBytes)
+
+      const second = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payloadTwo])
+      expect(second.status, second.stderr).toBe(0)
+      const finalBytes = await readFile(artifact)
+      expectAppendReceipt(second.stdout, { status: "failed", cycleId: "2".repeat(64), round: 2, alreadyPersisted: false }, finalBytes)
+      const finalText = finalBytes.toString("utf8")
+      expect(finalBytes.subarray(0, firstBytes.length)).toEqual(firstBytes)
+      expect(finalText).toContain("## Round 2 — 2026-08-26")
+      expect(finalText).toContain("- Status: failed")
+      expect((finalText.match(/### Summary/g) ?? []).length).toBe(2)
+      expect(finalText).toContain("\n### Proposed fixes")
+
+      const crlfArtifact = firstText.replace(/\n/g, "\r\n")
+      await writeFile(artifact, crlfArtifact, "utf8")
+      const third = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payloadTwo])
+      expect(third.status, third.stderr).toBe(0)
+      expect(JSON.parse(third.stdout).round).toBe(2)
+      const crlfFinal = await readFile(artifact)
+      expect(crlfFinal.subarray(0, Buffer.byteLength(crlfArtifact)).equals(Buffer.from(crlfArtifact))).toBe(true)
+      const missingDatePayload = JSON.parse(await readFile(payloadOne, "utf8"))
+      delete missingDatePayload.date
+      missingDatePayload.cycle_id = "7".repeat(64)
+      await writeFile(payloadOne, JSON.stringify(missingDatePayload))
+      const missingDate = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payloadOne])
+      expect(missingDate.status).toBe(2)
+      expect(missingDate.stderr).toContain("date must be YYYY-MM-DD")
+      expect(await readFile(artifact).then((bytes) => bytes.equals(crlfFinal))).toBe(true)
+      const impossibleDatePayload = JSON.parse(await readFile(payloadTwo, "utf8"))
+      impossibleDatePayload.cycle_id = "9".repeat(64)
+      impossibleDatePayload.date = "2026-02-31"
+      await writeFile(payloadTwo, JSON.stringify(impossibleDatePayload))
+      const impossibleDate = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payloadTwo])
+      expect(impossibleDate.status).toBe(2)
+      expect(impossibleDate.stderr).toContain("date must be a real calendar date")
+      expect(await readFile(artifact).then((bytes) => bytes.equals(crlfFinal))).toBe(true)
+
+      expect(finalText).toContain("## Round 20 — quoted payload heading")
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
+
+  test("plan review artifact helper rejects incomplete eligible receipts", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "ce-doc-review-receipt-shape-"))
+    try {
+      git(repo, ["init", "-q"])
+      const plans = path.join(repo, "docs", "plans")
+      await mkdir(plans, { recursive: true })
+      const source = path.join(plans, "receipt-plan.md")
+      const payload = path.join(repo, "round.json")
+      await writeFile(source, "# Plan\n")
+      const { receipt } = await writePlanReviewReceipt(repo, source)
+      await writeFile(payload, JSON.stringify({
+        cycle_id: "6".repeat(64), date: "2026-08-25", status: "complete",
+        applied_changes: 0, proposed_fixes: 0, decisions: 0, fyi_observations: 0,
+        coverage: "complete",
+        result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(source), "hex"),
+        details: "",
+      }))
+
+      for (const field of ["docs_root", "plans_dir"]) {
+        const invalidReceipt = { ...receipt }
+        delete invalidReceipt[field]
+        const invalidPath = path.join(repo, `missing-${field}.json`)
+        await writeFile(invalidPath, JSON.stringify(invalidReceipt))
+        const result = runPlanReviewArtifact(repo, ["append", "--receipt", invalidPath, "--payload", payload])
+        expect(result.status).toBe(2)
+        expect(result.stderr).toContain(`${field} must be a non-empty string`)
+        expect(await lstat(String(receipt.artifact_path)).then(() => true, () => false)).toBe(false)
+      }
+
+      for (const [field, value] of [["docs_root", "other-docs"], ["plans_dir", path.join(repo, "other-docs", "plans")]] as const) {
+        const invalidReceipt = { ...receipt, [field]: value }
+        const invalidPath = path.join(repo, `mismatch-${field}.json`)
+        await writeFile(invalidPath, JSON.stringify(invalidReceipt))
+        const result = runPlanReviewArtifact(repo, ["append", "--receipt", invalidPath, "--payload", payload])
+        expect(result.status).toBe(2)
+        expect(result.stderr).toContain("plans_dir does not match docs_root")
+        expect(await lstat(String(receipt.artifact_path)).then(() => true, () => false)).toBe(false)
+      }
+
+      const invalidUtf8Receipt = path.join(repo, "invalid-utf8-receipt.json")
+      await writeFile(invalidUtf8Receipt, Buffer.from([0xff, 0xfe]))
+      const invalidReceiptResult = runPlanReviewArtifact(repo, ["append", "--receipt", invalidUtf8Receipt, "--payload", payload])
+      expect(invalidReceiptResult.status).toBe(2)
+      expect(invalidReceiptResult.stderr).toContain("invalid plan review intake receipt")
+      expect(invalidReceiptResult.stderr).not.toContain("Traceback")
+
+      const invalidUtf8Payload = path.join(repo, "invalid-utf8-payload.json")
+      await writeFile(invalidUtf8Payload, Buffer.from([0xff, 0xfe]))
+      const validReceiptPath = path.join(repo, "valid-receipt.json")
+      await writeFile(validReceiptPath, JSON.stringify(receipt))
+      const invalidPayloadResult = runPlanReviewArtifact(repo, ["append", "--receipt", validReceiptPath, "--payload", invalidUtf8Payload])
+      expect(invalidPayloadResult.status).toBe(2)
+      expect(invalidPayloadResult.stderr).toContain("invalid review round payload")
+      expect(invalidPayloadResult.stderr).not.toContain("Traceback")
+      expect(await lstat(String(receipt.artifact_path)).then(() => true, () => false)).toBe(false)
+
+      const surrogatePayload = path.join(repo, "surrogate-payload.json")
+      await writeFile(surrogatePayload, `{"cycle_id":"${"b".repeat(64)}","date":"2026-08-25","status":"complete","applied_changes":0,"proposed_fixes":0,"decisions":0,"fyi_observations":0,"coverage":"complete","result_source_sha256":"${Bun.CryptoHasher.hash("sha256", await readFile(source), "hex")}","details":"\\ud800"}`)
+      const surrogateResult = runPlanReviewArtifact(repo, ["append", "--receipt", validReceiptPath, "--payload", surrogatePayload])
+      expect(surrogateResult.status).toBe(2)
+      expect(surrogateResult.stderr).toContain("unpaired Unicode surrogate")
+      expect(surrogateResult.stderr).not.toContain("Traceback")
+      expect(await lstat(String(receipt.artifact_path)).then(() => true, () => false)).toBe(false)
+
+      const hugeRoundArtifact = String(receipt.artifact_path)
+      const ownedHeader = `<!-- ce-doc-review-artifact: v2 source-stem=${Buffer.from("docs/plans/receipt-plan").toString("base64url")} -->\n# Review of \`receipt-plan.md\`\n\nSource: \`docs/plans/receipt-plan.md\`\n\n`
+      const hugeRoundBytes = Buffer.from(`${ownedHeader}<!-- ce-doc-review-round: ${"9".repeat(5000)} -->\n`)
+      await writeFile(hugeRoundArtifact, hugeRoundBytes)
+      const hugeRoundResult = runPlanReviewArtifact(repo, ["append", "--receipt", validReceiptPath, "--payload", payload])
+      expect(hugeRoundResult.status).toBe(2)
+      expect(hugeRoundResult.stderr).toContain("round marker is too large")
+      expect(hugeRoundResult.stderr).not.toContain("Traceback")
+      expect((await readFile(hugeRoundArtifact)).equals(hugeRoundBytes)).toBe(true)
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
+
+  test("plan review artifact helper continues one history across same-stem format conversion", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "ce-doc-review-format-conversion-"))
+    try {
+      git(repo, ["init", "-q"])
+      const plans = path.join(repo, "docs", "plans")
+      await mkdir(plans, { recursive: true })
+      const html = path.join(plans, "converted-plan.html")
+      const markdown = path.join(plans, "converted-plan.md")
+      const firstPayload = path.join(repo, "html-round.json")
+      const secondPayload = path.join(repo, "markdown-round.json")
+      const thirdPayload = path.join(repo, "markdown-round-three.json")
+      await writeFile(html, "<h1>Plan</h1>\n")
+      const { path: htmlReceipt } = await writePlanReviewReceipt(repo, html, "html-receipt.json")
+      await writeFile(firstPayload, JSON.stringify({
+        cycle_id: "4".repeat(64), date: "2026-08-25", status: "complete",
+        applied_changes: 0, proposed_fixes: 0, decisions: 0, fyi_observations: 0,
+        coverage: "html complete",
+        result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(html), "hex"),
+        details: "",
+      }))
+      const first = runPlanReviewArtifact(repo, ["append", "--receipt", htmlReceipt, "--payload", firstPayload])
+      expect(first.status, first.stderr).toBe(0)
+
+      await writeFile(markdown, "# Converted plan\n")
+      const markdownResolved = runPlanReviewArtifact(repo, ["resolve", "--source", markdown])
+      expect(markdownResolved.status, markdownResolved.stderr).toBe(0)
+      const markdownReceipt = path.join(repo, "markdown-receipt.json")
+      await writeFile(markdownReceipt, markdownResolved.stdout)
+      await writeFile(secondPayload, JSON.stringify({
+        cycle_id: "5".repeat(64), date: "2026-08-26", status: "complete",
+        applied_changes: 0, proposed_fixes: 0, decisions: 0, fyi_observations: 0,
+        coverage: "markdown complete",
+        result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(markdown), "hex"),
+        details: "",
+      }))
+      await writeFile(thirdPayload, JSON.stringify({
+        cycle_id: "6".repeat(64), date: "2026-08-27", status: "complete",
+        applied_changes: 0, proposed_fixes: 0, decisions: 0, fyi_observations: 0,
+        coverage: "markdown round three",
+        result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(markdown), "hex"),
+        details: "",
+      }))
+      const second = runPlanReviewArtifact(repo, ["append", "--receipt", markdownReceipt, "--payload", secondPayload])
+      expect(second.status, second.stderr).toBe(0)
+      expect(JSON.parse(second.stdout).round).toBe(2)
+      const history = await readFile(path.join(plans, "converted-plan-review.md"), "utf8")
+      expect(history).toContain("source-stem=")
+      expect(history).toContain("<!-- ce-doc-review-round: 1 -->\n## Round 1 — 2026-08-25")
+      expect(history).toContain("<!-- ce-doc-review-round: 2 -->\n## Round 2 — 2026-08-26")
+      const third = runPlanReviewArtifact(repo, ["append", "--receipt", markdownReceipt, "--payload", thirdPayload])
+      expect(third.status, third.stderr).toBe(0)
+      expect(JSON.parse(third.stdout).round).toBe(3)
+      const thirdHistory = await readFile(path.join(plans, "converted-plan-review.md"), "utf8")
+      expect(thirdHistory).toContain("<!-- ce-doc-review-round: 3 -->\n## Round 3 — 2026-08-27")
+      expect(await readFile(html, "utf8")).toBe("<h1>Plan</h1>\n")
+
+      const currentHistory = history
+      for (const [sourceExtension, targetExtension, ownership] of [
+        [".html", ".md", "v1"],
+        [".md", ".html", "v1"],
+        [".html", ".md", "legacy-header"],
+        [".md", ".html", "legacy-header"],
+      ] as const) {
+        const sourcePath = path.join(plans, `legacy-${ownership}${sourceExtension.toUpperCase()}`)
+        const targetPath = path.join(plans, `legacy-${ownership}${targetExtension.toUpperCase()}`)
+        const artifactPath = path.join(plans, `legacy-${ownership}-review.md`)
+        await writeFile(sourcePath, sourceExtension === ".html" ? "<h1>Legacy</h1>\n" : "# Legacy\n")
+        const { path: sourceReceipt, receipt: sourceReceiptBody } = await writePlanReviewReceipt(repo, sourcePath, `${ownership}-${sourceExtension}-receipt.json`)
+        const sourceRelative = String(sourceReceiptBody.source_relative)
+        const initialHistory = ownership === "v1"
+          ? `<!-- ce-doc-review-artifact: v1 source=${Buffer.from(sourceRelative).toString("base64url")} -->\n# Review of \`${path.basename(sourcePath)}\`\n\nSource: \`${sourceRelative}\`\n\n<!-- ce-doc-review-round: 1 -->\n## Round 1 — 2026-08-25\n\n### Summary\n\n- Status: complete\n- Applied changes: 0\n- Proposed fixes: 0\n- Decisions: 0\n- FYI observations: 0\n- Coverage: legacy\n`
+          : `# Review of \`${path.basename(sourcePath)}\`\n\nSource: \`${sourceRelative}\`\n\n<!-- ce-doc-review-round: 1 -->\n## Round 1 — 2026-08-25\n\n### Summary\n\n- Status: complete\n- Applied changes: 0\n- Proposed fixes: 0\n- Decisions: 0\n- FYI observations: 0\n- Coverage: legacy\n`
+        await writeFile(artifactPath, initialHistory)
+        await writeFile(targetPath, targetExtension === ".html" ? "<h1>Converted</h1>\n" : "# Converted\n")
+        const targetResolved = runPlanReviewArtifact(repo, ["resolve", "--source", targetPath])
+        expect(targetResolved.status, targetResolved.stderr).toBe(0)
+        const targetReceipt = path.join(repo, `${ownership}-${targetExtension}-receipt.json`)
+        await writeFile(targetReceipt, targetResolved.stdout)
+        const nextPayload = path.join(repo, `${ownership}-${targetExtension}-round.json`)
+        await writeFile(nextPayload, JSON.stringify({
+          cycle_id: Bun.CryptoHasher.hash("sha256", `${ownership}:${sourceExtension}:${targetExtension}`, "hex"),
+          date: "2026-08-26", status: "complete",
+          applied_changes: 0, proposed_fixes: 0, decisions: 0, fyi_observations: 0,
+          coverage: "converted",
+          result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(targetPath), "hex"),
+          details: "",
+        }))
+        const appended = runPlanReviewArtifact(repo, ["append", "--receipt", targetReceipt, "--payload", nextPayload])
+        expect(appended.status, appended.stderr).toBe(0)
+        expect(JSON.parse(appended.stdout).round).toBe(2)
+        const appendedHistory = await readFile(artifactPath, "utf8")
+        expect(appendedHistory.startsWith(initialHistory)).toBe(true)
+        expect((appendedHistory.match(/<!-- ce-doc-review-round: 2 -->\n## Round 2 — 2026-08-26/g) ?? []).length).toBe(1)
+        expect(await realpath(String(JSON.parse(targetResolved.stdout).artifact_path))).toBe(await realpath(artifactPath))
+      }
+
+      expect(currentHistory).toContain("## Round 2 — 2026-08-26")
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
+
+
+  test("plan review artifact helper binds append to intake and post-cycle bytes", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "ce-doc-review-artifact-integrity-"))
+    try {
+      git(repo, ["init", "-q"])
+      const plans = path.join(repo, "docs", "plans")
+      await mkdir(plans, { recursive: true })
+      const source = path.join(plans, "payments-plan.md")
+      const artifact = path.join(plans, "payments-plan-review.md")
+      const payload = path.join(repo, "round.json")
+      await writeFile(source, "# Original\n", { mode: 0o600 })
+      const { path: receiptPath, receipt } = await writePlanReviewReceipt(repo, source)
+      const basePayload = {
+        cycle_id: "3".repeat(64),
+        date: "2026-08-25",
+        status: "complete",
+        applied_changes: 0,
+        proposed_fixes: 0,
+        decisions: 0,
+        fyi_observations: 0,
+        coverage: "complete",
+        result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(source), "hex"),
+        details: "",
+      }
+
+      await writeFile(artifact, "# Existing unrelated review\n")
+      await writeFile(payload, JSON.stringify(basePayload))
+      const collision = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      expect(collision.status).toBe(2)
+      expect(collision.stderr).toContain("collides with a file not owned by this plan source")
+      expect(await readFile(artifact, "utf8")).toBe("# Existing unrelated review\n")
+
+      await rm(artifact)
+      await writeFile(source, "# Review-owned fix\n")
+      const postFixSha256 = Bun.CryptoHasher.hash("sha256", await readFile(source), "hex")
+      await writeFile(payload, JSON.stringify({ ...basePayload, result_source_sha256: postFixSha256 }))
+      const postFix = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      expect(postFix.status, postFix.stderr).toBe(0)
+      await mkdir(path.join(repo, ".compound-engineering"), { recursive: true })
+      await writeFile(path.join(repo, ".compound-engineering", "config.yaml"), "docs_root: other-docs\n")
+      await writeFile(source, "# Ordinary edit after committed cycle\n")
+      const lostReceiptRetry = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      expect(lostReceiptRetry.status, lostReceiptRetry.stderr).toBe(0)
+      expect(JSON.parse(lostReceiptRetry.stdout)).toMatchObject({ round: 1, already_persisted: true })
+      await writeFile(payload, JSON.stringify({ ...basePayload, cycle_id: "8".repeat(64), result_source_sha256: postFixSha256 }))
+      const staleRootNewCycle = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      expect(staleRootNewCycle.status).toBe(2)
+      expect(staleRootNewCycle.stderr).toContain("outside the current configured plans directory")
+      await rm(path.join(repo, ".compound-engineering", "config.yaml"))
+
+
+      await writeFile(source, "# Concurrent change\n")
+      await writeFile(payload, JSON.stringify({
+        ...basePayload,
+        cycle_id: "8".repeat(64),
+        date: "2026-08-26",
+        result_source_sha256: postFixSha256,
+      }))
+      const stale = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      expect(stale.status).toBe(2)
+      expect(stale.stderr).toContain("plan source changed after review cycle")
+      const currentSha256 = Bun.CryptoHasher.hash("sha256", await readFile(source), "hex")
+      await writeFile(payload, JSON.stringify({
+        ...basePayload,
+        cycle_id: "a".repeat(64),
+        date: "2026-08-27",
+        result_source_sha256: currentSha256,
+        coverage: "complete\n\n### Forged section",
+      }))
+      const multiline = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      expect(multiline.status).toBe(2)
+      expect(multiline.stderr).toContain("coverage must be one logical line")
+
+
+      await writeFile(payload, JSON.stringify({
+        ...basePayload,
+        cycle_id: "3".repeat(64),
+        status: "degraded",
+        result_source_sha256: currentSha256,
+      }))
+      const mismatchedRetry = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      expect(mismatchedRetry.status).toBe(2)
+      expect(mismatchedRetry.stderr).toContain("reused with a different payload")
+
+      if (process.platform !== "win32") {
+        await chmod(source, 0o400)
+        const artifactMode = (await stat(artifact)).mode & 0o777
+        await writeFile(payload, JSON.stringify({
+          ...basePayload,
+          cycle_id: "e".repeat(64),
+          date: "2026-08-28",
+          result_source_sha256: currentSha256,
+        }))
+        const modePreserved = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+        expect(modePreserved.status, modePreserved.stderr).toBe(0)
+        expect((await stat(artifact)).mode & 0o777).toBe(artifactMode)
+      }
+
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
+
+
+  test("plan review artifact helper ignores stale lock files and rejects held locks", async () => {
+    const repo = await mkdtemp(path.join(os.tmpdir(), "ce-doc-review-artifact-lock-"))
+    try {
+      git(repo, ["init", "-q"])
+      const plans = path.join(repo, "docs", "plans")
+      await mkdir(plans, { recursive: true })
+      const source = path.join(plans, "concurrent-plan.md")
+      const payload = path.join(repo, "round.json")
+      const lock = path.join(plans, ".concurrent-plan-review.md.lock")
+      await writeFile(source, "# Plan\n")
+      const { path: receiptPath, receipt } = await writePlanReviewReceipt(repo, source)
+      await writeFile(payload, JSON.stringify({
+        cycle_id: "6".repeat(64),
+        date: "2026-08-25",
+        status: "complete",
+        applied_changes: 0,
+        proposed_fixes: 0,
+        decisions: 0,
+        fyi_observations: 0,
+        coverage: "complete",
+        result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(source), "hex"),
+        details: "",
+      }))
+
+      await writeFile(lock, "stale but unlocked\n")
+      const staleLock = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+      const beforeHeld = await readFile(String(receipt.artifact_path))
+      expect(staleLock.status, staleLock.stderr).toBe(0)
+
+      const lockerCode = [
+        "import os, sys, time",
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)",
+        process.platform === "win32" ? "import msvcrt" : "import fcntl",
+        process.platform === "win32" ? "os.write(fd, b'\\0') if os.fstat(fd).st_size == 0 else None" : "fcntl.flock(fd, fcntl.LOCK_EX)",
+        process.platform === "win32" ? "os.lseek(fd, 0, os.SEEK_SET)" : "pass",
+        process.platform === "win32" ? "msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)" : "pass",
+        "print('locked', flush=True)",
+        "time.sleep(60)",
+      ].join("; ")
+      const locker = spawn(PYTHON!.command, [...PYTHON!.prefixArgs, "-c", lockerCode, lock], { stdio: ["ignore", "pipe", "pipe"] })
+      try {
+        const ready = Promise.withResolvers<void>()
+        let lockerStderr = ""
+        locker.stderr.on("data", (chunk) => { lockerStderr += String(chunk) })
+        locker.stdout.once("data", () => ready.resolve())
+        locker.once("error", ready.reject)
+        locker.once("exit", (code) => ready.reject(new Error(`locker exited before readiness (${code}): ${lockerStderr}`)))
+        await ready.promise
+        await writeFile(payload, JSON.stringify({
+          ...JSON.parse(await readFile(payload, "utf8")),
+          cycle_id: "c".repeat(64),
+          date: "2026-08-26",
+        }))
+        const held = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+        expect(held.status).toBe(2)
+        expect((await readFile(String(receipt.artifact_path))).equals(beforeHeld)).toBe(true)
+        expect(held.stderr).toContain("locked by another writer")
+      } finally {
+        if (locker.exitCode === null) {
+          const exited = Promise.withResolvers<void>()
+          locker.once("exit", () => exited.resolve())
+          locker.kill("SIGTERM")
+          await exited.promise
+        }
+      }
+
+      const afterRelease = runPlanReviewArtifact(repo, ["append", "--receipt", receiptPath, "--payload", payload])
+
+      const lockFailureRepo = await mkdtemp(path.join(os.tmpdir(), "ce-doc-review-lock-open-"))
+      try {
+        git(lockFailureRepo, ["init", "-q"])
+        const lockFailurePlans = path.join(lockFailureRepo, "docs", "plans")
+        await mkdir(lockFailurePlans, { recursive: true })
+        const lockFailureSource = path.join(lockFailurePlans, "blocked-plan.md")
+        const lockFailurePayload = path.join(lockFailureRepo, "round.json")
+        await writeFile(lockFailureSource, "# Plan\n")
+        const { path: lockFailureReceipt } = await writePlanReviewReceipt(lockFailureRepo, lockFailureSource)
+        await writeFile(lockFailurePayload, JSON.stringify({
+          cycle_id: "d".repeat(64), date: "2026-08-25", status: "complete",
+          applied_changes: 0, proposed_fixes: 0, decisions: 0, fyi_observations: 0,
+          coverage: "complete",
+          result_source_sha256: Bun.CryptoHasher.hash("sha256", await readFile(lockFailureSource), "hex"),
+          details: "",
+        }))
+        await mkdir(path.join(lockFailurePlans, ".blocked-plan-review.md.lock"))
+        const lockOpenFailure = runPlanReviewArtifact(lockFailureRepo, ["append", "--receipt", lockFailureReceipt, "--payload", lockFailurePayload])
+        expect(lockOpenFailure.status).toBe(2)
+        expect(lockOpenFailure.stderr).toContain("review artifact append failed")
+        expect(lockOpenFailure.stderr).not.toContain("Traceback")
+      } finally {
+        await rm(lockFailureRepo, { recursive: true, force: true })
+      }
+      expect(afterRelease.status, afterRelease.stderr).toBe(0)
+    } finally {
+      await rm(repo, { recursive: true, force: true })
+    }
+  })
+
+  test("plan review artifact references preserve complete Python command prefixes", async () => {
+    const references = await Promise.all([
+      readRepoFile("skills/ce-doc-review/references/document-intake.md"),
+      readRepoFile("skills/ce-doc-review/references/plan-review-artifact.md"),
+    ])
+    const expected = [
+      { candidate: "python3", argv: ["python3"] },
+      { candidate: "python", argv: ["python"] },
+      { candidate: "py -3", argv: ["py", "-3"] },
+    ]
+
+    for (const reference of references) {
+      expect(parsePythonCommandPrefixTable(reference)).toEqual(expected)
+      expect(reference).toContain("append the version-probe arguments to the entire selected `<working-python-command-prefix>`")
+      expect(reference).toMatch(/^<working-python-command-prefix> "\$SKILL_DIR\/scripts\/plan-review-artifact\.py" (?:resolve|append) /m)
+    }
+
+    expect(() => parsePythonCommandPrefixTable(`${references[0]}\n| \`python3\` | \`[\"python3\"]\` |`)).toThrow("duplicate")
+    expect(parsePythonCommandPrefixTable(references[0].replace('| `py -3` | `["py", "-3"]` |', ""))).not.toEqual(expected)
+    expect(() => parsePythonCommandPrefixTable(references[0].replace('["py", "-3"]', '"py"'))).toThrow()
+  })
+
+  test("plan review artifact references pin semantic receipt fields", async () => {
+    const intake = await readRepoFile("skills/ce-doc-review/references/document-intake.md")
+    const artifact = await readRepoFile("skills/ce-doc-review/references/plan-review-artifact.md")
+
+    for (const field of ["source_path", "source_relative", "repo_root", "docs_root", "plans_dir", "artifact_path"]) {
+      expect(intake).toContain(`\`${field}\``)
+    }
+    expect(intake).toContain("`eligible: true`")
+    expect(intake).toContain("`eligible: false`")
+    expect(intake).toContain("non-empty reason and no artifact path")
+
+    for (const field of ["source and artifact identity", "`cycle_id` and `status`", "positive integer", "`already_persisted` is boolean", "lowercase SHA-256 digest"]) {
+      expect(artifact).toContain(field)
+    }
+  })
+
+  test("plan review artifact contract closes each cycle before re-review", async () => {
+    const skill = await readRepoFile("skills/ce-doc-review/SKILL.md")
+    const intake = await readRepoFile("skills/ce-doc-review/references/document-intake.md")
+    const artifact = await readRepoFile("skills/ce-doc-review/references/plan-review-artifact.md")
     const synthesis = await readRepoFile(
       "skills/ce-doc-review/references/synthesis-and-presentation.md"
     )
+    const walkthrough = await readRepoFile("skills/ce-doc-review/references/walkthrough.md")
 
-    // Three options when fixes are queued
-    expect(synthesis).toContain("Apply decisions and proceed to <next stage>")
-    expect(synthesis).toContain("Apply decisions and re-review")
-    expect(synthesis).toContain("Exit without further action")
+    expect(skill).toContain("resolved `<root>/plans/`")
+    expect(skill).toContain("exactly one terminal outcome")
+    expect(skill).toContain("grouped confirmation, decision interaction, presentation-only FYI")
+    expect(intake).toContain("Durable-artifact preflight — before dispatch")
+    expect(intake).toContain("without requiring Python")
+    expect(intake).toContain("review histories are outputs, never source content")
+    expect(intake).toContain("`py -3`")
+    expect(intake).toContain("sys.version_info >= (3, 9)")
+    expect(artifact).toContain("before** the `Re-review the updated document` branch")
+    expect(artifact).toContain("post-cycle digest")
+    expect(artifact).toContain("--receipt \"<intake-receipt.json>\"")
+    expect(artifact).toContain("`already_persisted: true`")
+    expect(artifact).toContain("lowercase SHA-256 `cycle_id`")
+    expect(artifact).toContain("ambiguous because atomic replacement can complete before response delivery")
+    expect(intake).toContain("exactly one parseable JSON object")
+    expect(intake).toContain("semantically invalid receipt is a pre-dispatch intake failure")
+    expect(artifact).toContain("whose `cycle_id` and `status` match the payload")
+    expect(artifact).toContain("before mutable current-root or source-fingerprint gates")
+    expect(artifact).toContain("Retry the exact same receipt and byte-identical payload once")
+    expect(artifact).toContain("Do not claim cross-invocation retry safety")
+    expect(intake).toContain("exact internal `artifact:none` token")
+    expect(intake).toContain("before reading")
+    expect(synthesis).toContain("markerless `failed` receipt")
+    expect(synthesis).toContain("Before any interactive completion report or Phase 5 question")
+    expect(synthesis).toContain("emits no successful `Review complete` marker")
+    expect(synthesis).toContain("without `Review status`, a Ready verdict")
+    expect(synthesis).toContain("After successful append, emit the unified completion report")
+    expect(synthesis).toContain("Stop without `Review complete` or progression")
+    expect(synthesis).toContain("Do not proceed to another review cycle")
+    expect(walkthrough).toContain("Review status: <complete | degraded>")
+    expect(walkthrough).toContain("qualify the verdict as not fully verified rather than `Ready`")
+    const phaseFive = synthesis.slice(synthesis.indexOf("## Phase 5: Next Action"))
+    const mutationGate = phaseFive.indexOf("require that no review-owned mutation failure remains unresolved")
+    const appendGate = phaseFive.indexOf("complete the current cycle's durable append")
+    const successReport = phaseFive.indexOf("After successful append, emit the unified completion report")
+    const terminalQuestion = phaseFive.indexOf("**Stem:** `What next?`")
+    expect(mutationGate).toBeGreaterThanOrEqual(0)
+    expect(appendGate).toBeGreaterThan(mutationGate)
+    expect(successReport).toBeGreaterThan(appendGate)
+    expect(terminalQuestion).toBeGreaterThan(successReport)
+    expect(walkthrough).toContain("an unresolved review-owned mutation failure never reaches the report")
+    expect(synthesis).toContain("return without durable append or a successful terminal envelope")
 
-    // Two options in the zero-actionable case with the adapted label
-    expect(synthesis).toContain("fixes_applied_count == 0")
-    expect(synthesis).toContain("zero-actionable case")
+    const nonInteractiveStart = synthesis.indexOf("**Non-interactive mode:** Do not use interactive question tools")
+    const nonInteractiveEnd = synthesis.indexOf("**Interactive mode:**", nonInteractiveStart)
+    const nonInteractive = synthesis.slice(nonInteractiveStart, nonInteractiveEnd)
+    const nonInteractiveFailure = nonInteractive.indexOf("return without durable append or a successful terminal envelope")
+    const nonInteractiveAppend = nonInteractive.indexOf("append that exact cycle")
+    const nonInteractiveEnvelope = nonInteractive.indexOf("Document review complete (non-interactive mode).")
+    const nonInteractiveMarker = nonInteractive.lastIndexOf("Review complete")
+    expect(nonInteractiveFailure).toBeGreaterThanOrEqual(0)
+    expect(nonInteractiveAppend).toBeGreaterThan(nonInteractiveFailure)
+    expect(nonInteractiveEnvelope).toBeGreaterThan(nonInteractiveAppend)
+    expect(nonInteractiveMarker).toBeGreaterThan(nonInteractiveEnvelope)
+    expect(phaseFive).toContain("terminal_action: proceed")
+    expect(phaseFive).toContain("terminal_action: exit")
+    expect(phaseFive.indexOf("terminal_action: proceed")).toBeLessThan(phaseFive.indexOf("terminal_action: exit"))
+    expect(phaseFive).toContain("returns no terminal marker yet")
+  })
 
-    // Next-stage substitution rules documented, readiness-aware: a
-    // requirements-only artifact routes to planning, implementation-ready to
-    // execution (unified and legacy classifications both covered).
+  test("document review preserves the author-owned review boundary", async () => {
+    const [skill, docs, securityLens, template, synthesis] = await Promise.all([
+      readRepoFile("skills/ce-doc-review/SKILL.md"),
+      readRepoFile("docs/skills/ce-doc-review.md"),
+      readRepoFile("skills/ce-doc-review/references/personas/security-lens-reviewer.md"),
+      readRepoFile("skills/ce-doc-review/references/subagent-template.md"),
+      readRepoFile("skills/ce-doc-review/references/synthesis-and-presentation.md"),
+    ])
+    expect(skill).toContain("Author-owned review boundary")
+    expect(skill).toContain("explicit author decision")
+    expect(skill).toContain("must not remove, weaken, or reinterpret it")
+    expect(docs).toContain("Author decision: review the proposal, not covert mutation of the review")
+    expect(docs).toContain("must not remove, weaken, broaden, or reinterpret it")
+    expect(securityLens).toContain("someone secretly changing the reviewed file between review phases")
+    expect(securityLens).toContain("technical proposal described by the document")
+    expect(template).toContain("Secret mutation of the review input or review workflow")
+    expect(template).toContain("does not suppress security flaws in the system the document proposes")
+    expect(synthesis).toContain("integrity of the review mechanism itself")
+    expect(synthesis).toContain("Continue to surface security flaws in the technical proposal")
+  })
+
+  test("document review retains evidence-distinct primer entries and markerless failures", async () => {
+    const [primer, modes] = await Promise.all([
+      readRepoFile("skills/ce-doc-review/references/decision-primer.md"),
+      readRepoFile("skills/ce-doc-review/references/modes.md"),
+    ])
+    expect(primer).toContain("normalized section/title plus evidence overlap")
+    expect(primer).toContain("materially different evidence remain separate entries")
+    expect(primer).toContain("After a complete subsequent synthesis")
+    expect(primer).toContain("retain it across degraded or failed coverage")
+    expect(modes).toContain("after a `complete` or `degraded` envelope")
+    expect(modes).toContain("markerless failure shape")
+    expect(modes).toContain("Only `terminal_status == failed` or artifact-persistence failure")
+    expect(modes).toContain("optional reviewer failure may remain `complete`")
+  })
+
+  test("terminal question is mutation-free and readiness-aware", async () => {
+    const [synthesis, walkthrough] = await Promise.all([
+      readRepoFile("skills/ce-doc-review/references/synthesis-and-presentation.md"),
+      readRepoFile("skills/ce-doc-review/references/walkthrough.md"),
+    ])
+
+    expect(synthesis).toContain("A. Proceed to <next stage>")
+    expect(synthesis).toContain("B. Re-review the updated document")
+    expect(synthesis).toContain("C. Exit without further action")
+    expect(synthesis).toContain("No option applies or reapplies a document edit")
+    expect(synthesis).not.toContain("Apply decisions and proceed to <next stage>")
+    expect(synthesis).not.toContain("Apply decisions and re-review")
+
     expect(synthesis).toContain("requirements-only unified plan")
     expect(synthesis).toContain("implementation-ready unified plan")
-    expect(synthesis).toContain("legacy standalone requirements doc")
-    expect(synthesis).toContain("legacy implementation plan")
-    expect(synthesis).toContain("ce-plan")
     expect(synthesis).toContain("ce-work")
+    expect(synthesis).toContain("landed in the **current cycle**")
+    expect(synthesis).toContain("Earlier-cycle or merely session-wide fixes do not qualify")
+    const reReviewTransition = synthesis.slice(synthesis.indexOf("`Re-review the updated document` returns no terminal marker yet"), synthesis.indexOf("Only that later cycle's eventual Proceed or Exit"))
+    const materializePrimer = reReviewTransition.indexOf("Before clearing anything, materialize or merge")
+    const firstPrimer = reReviewTransition.indexOf("creates the first primer on the Round 1 -> Round 2 transition")
+    const clearCycle = reReviewTransition.indexOf("clear the prior cycle's findings, dispositions")
+    const redispatch = reReviewTransition.indexOf("before dispatching the next cycle")
+    expect(materializePrimer).toBeGreaterThanOrEqual(0)
+    expect(firstPrimer).toBeGreaterThan(materializePrimer)
+    expect(clearCycle).toBeGreaterThan(firstPrimer)
+    expect(redispatch).toBeGreaterThan(clearCycle)
+    expect(reReviewTransition).toContain("cycle ID, payload, append receipt")
+    const withdrawalStart = walkthrough.indexOf("**An Apply-triggered withdrawal never carries forward as rejected-class.**")
+    const withdrawalEnd = walkthrough.indexOf("\n---", withdrawalStart)
+    const withdrawalRecovery = walkthrough.slice(withdrawalStart, withdrawalEnd)
+    const removeApplied = withdrawalRecovery.indexOf("remove each successfully landed entry from the Apply set")
+    const removeWithdrawn = withdrawalRecovery.indexOf("remove each dependent item from Withdrawn")
+    const restoreOriginalOrder = withdrawalRecovery.indexOf("restore it to the remaining-findings queue in original severity/document order")
+    const resetCursor = withdrawalRecovery.indexOf("set the current position to the first restored finding")
+    const recomputePosition = withdrawalRecovery.indexOf("recompute subsequent positions/counts from that rebuilt queue")
+    const reroute = withdrawalRecovery.indexOf("return to per-finding routing before completion")
+    const retainPending = withdrawalRecovery.indexOf("Retain only unresolved or newly chosen Apply entries")
+    const blockCompletion = withdrawalRecovery.indexOf("cannot append, report completion, or offer Phase 5")
+    const failureAttribution = withdrawalRecovery.indexOf("failure section names the reverted withdrawal and the failed Apply")
+    expect(removeApplied).toBeGreaterThanOrEqual(0)
+    expect(removeWithdrawn).toBeGreaterThan(removeApplied)
+    expect(restoreOriginalOrder).toBeGreaterThan(removeWithdrawn)
+    expect(resetCursor).toBeGreaterThan(restoreOriginalOrder)
+    expect(recomputePosition).toBeGreaterThan(resetCursor)
+    expect(reroute).toBeGreaterThan(recomputePosition)
+    expect(retainPending).toBeGreaterThan(reroute)
+    expect(blockCompletion).toBeGreaterThan(retainPending)
+    expect(failureAttribution).toBeGreaterThan(blockCompletion)
+    const stateSection = walkthrough.slice(walkthrough.indexOf("## State"), walkthrough.indexOf("## End-of-walk-through execution"))
+    expect(stateSection).toContain("Before end-of-walk-through execution begins")
+    expect(stateSection).toContain("every successful edit is an external side effect")
+    expect(stateSection).toContain("stop the interrupted cycle without appending or claiming completion")
+    expect(stateSection.indexOf("Before end-of-walk-through execution begins")).toBeLessThan(stateSection.indexOf("Once the execution pass begins"))
+    expect(stateSection.indexOf("Once the execution pass begins")).toBeLessThan(stateSection.indexOf("fresh review of the current document bytes"))
+  })
+  test("checked-in durable review ledger has complete summaries", async () => {
+    const ledger = await readRepoFile("docs/plans/ce-doc-review-durable-plan-artifacts-review.md")
+    const markerMatches = [...ledger.matchAll(/^<!-- ce-doc-review-round: (\d+) -->\n## Round (\d+) — /gm)]
+    const roundMarkers = markerMatches.map((match) => Number(match[1]))
+    expect(roundMarkers).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24])
+    expect(markerMatches.every((match) => match[1] === match[2])).toBe(true)
+    const rounds = markerMatches.map((match, index) =>
+      ledger.slice(match.index, markerMatches[index + 1]?.index ?? ledger.length),
+    )
+    const categories = [
+      ["Applied changes", "Applied changes", /^- Applied:/gm],
+      ["Proposed fixes", "Proposed fixes", /^- (?:Pending|Proposed):/gm],
+      ["Decisions", "Decisions", /^- (?:Pending|Decision):/gm],
+      ["FYI observations", "FYI observations", /^- /gm],
+    ] as const
+
+    for (const round of rounds) {
+      expect(round).toContain("### Summary")
+      const summaryStart = round.indexOf("### Summary")
+      const summaryEnd = round.indexOf("\n### ", summaryStart + "### Summary".length)
+      const summary = summaryEnd === -1 ? round.slice(summaryStart) : round.slice(summaryStart, summaryEnd)
+      expect(summary.match(/^- Status: (complete|degraded|failed)$/m)?.[1]).toBeTruthy()
+      expect(summary.match(/^- Coverage: (.+)$/m)?.[1]?.trim()).toBeTruthy()
+
+      for (const [label, heading, bulletPattern] of categories) {
+        const countMatch = summary.match(new RegExp(`^- ${label}: (\\d+)$`, "m"))
+        expect(countMatch, `missing ${label} count in ${round.slice(0, 80)}`).not.toBeNull()
+        const count = Number(countMatch?.[1])
+        const section = round.match(new RegExp(`### ${heading}\\n\\n([\\s\\S]*?)(?=\\n### |$)`))?.[1] ?? ""
+        const bullets = (section.match(bulletPattern) ?? []).length
+        expect(bullets, `${label} count mismatch in ${round.slice(0, 80)}`).toBe(count)
+      }
+    }
+  })
+
+  test("document review callers branch on terminal outcomes", async () => {
+    const [planHandoff, brainstormHandoff, loopProtocol] = await Promise.all([
+      readRepoFile("skills/ce-plan/references/plan-handoff.md"),
+      readRepoFile("skills/ce-brainstorm/references/handoff.md"),
+      readRepoFile("skills/ce-doc-review-loop/references/loop-protocol.md"),
+    ])
+    for (const caller of [planHandoff, brainstormHandoff]) {
+      expect(caller).toContain("markerless `failed` receipt")
+      expect(caller).toContain("artifact-persistence failure")
+      expect(caller).toContain("started invocation")
+      expect(caller).toContain("without a parseable terminal receipt")
+    }
+    expect(planHandoff).toContain("pre-dispatch intake failure")
+    expect(planHandoff).toContain("without treating document review as complete or proceeding to Final Checks")
+    expect(planHandoff).toContain("Otherwise re-render this menu with refreshed counts only after a parseable `complete` or `degraded` result")
+    expect(planHandoff).toContain("stop the handoff without re-rendering the menu")
+    expect(brainstormHandoff).toContain("pre-dispatch intake failure")
+    expect(brainstormHandoff).toContain("If the host cannot invoke it")
+    expect(brainstormHandoff).toContain("pressure test did not run")
+    const [planDocs, brainstormDocs] = await Promise.all([
+      readRepoFile("docs/skills/ce-plan.md"),
+      readRepoFile("docs/skills/ce-brainstorm.md"),
+    ])
+    expect(planDocs).toContain("started invocation that returns no parseable terminal receipt")
+    expect(planDocs).toContain("never reopens execution options after persistence failure")
+    expect(brainstormDocs).toContain("started invocation without a parseable terminal receipt")
+    expect(brainstormDocs).toContain("review-history persistence failure takes precedence and stops the handoff")
+    expect(brainstormHandoff).toContain("stop this handoff without re-rendering Phase 4")
+    expect(brainstormHandoff).toContain("must be durably appended before progression")
+    expect(loopProtocol).toContain("For `complete` and `degraded`")
+    expect(loopProtocol).toContain("For `failed`, require the markerless parseable failed receipt")
+    const brainstormPersistence = brainstormHandoff.indexOf("classify artifact-persistence failure first")
+    const brainstormFailed = brainstormHandoff.indexOf("successfully persisted markerless `failed` receipt")
+    expect(brainstormPersistence).toBeGreaterThanOrEqual(0)
+    expect(brainstormFailed).toBeGreaterThan(brainstormPersistence)
+    const planPersistence = planHandoff.indexOf("classify artifact-persistence failure first")
+    const planFailed = planHandoff.indexOf("successfully persisted markerless failed result")
+    expect(planPersistence).toBeGreaterThanOrEqual(0)
+    expect(planFailed).toBeGreaterThan(planPersistence)
+    expect(brainstormDocs).toContain("review-history persistence failure takes precedence")
+    expect(brainstormHandoff).toContain("`terminal_action: proceed`")
+    expect(brainstormHandoff).toContain("`terminal_action: exit`")
+    expect(brainstormHandoff.indexOf("`terminal_action: proceed`")).toBeLessThan(brainstormHandoff.indexOf("`terminal_action: exit`"))
+    expect(planHandoff).toContain("`terminal_action: proceed`")
+    expect(planHandoff).toContain("`terminal_action: exit`")
+  })
+
+  test("shipped document-review callers declare distinct transition contracts", async () => {
+    const [brainstorm, plan, loop] = await Promise.all([
+      readRepoFile("skills/ce-brainstorm/references/handoff.md"),
+      readRepoFile("skills/ce-plan/references/plan-handoff.md"),
+      readRepoFile("skills/ce-doc-review-loop/references/loop-protocol.md"),
+    ])
+
+    expect(Object.fromEntries(parseReviewTransitionContract(brainstorm, "brainstorm_interactive"))).toEqual({
+      cannot_start: "return_to_menu",
+      persistence_failed: "stop",
+      complete_proceed: "re_render",
+      degraded_proceed: "re_render",
+      complete_exit: "stop",
+      degraded_exit: "stop",
+      review_failed_persisted: "return_to_menu",
+      malformed_started: "return_to_menu",
+    })
+    expect(Object.fromEntries(parseReviewTransitionContract(plan, "plan_interactive"))).toEqual({
+      cannot_start: "return_to_menu",
+      persistence_failed: "stop",
+      complete_proceed: "re_render",
+      degraded_proceed: "re_render",
+      complete_exit: "stop",
+      degraded_exit: "stop",
+      review_failed_persisted: "return_to_menu",
+      malformed_started: "return_to_menu",
+    })
+    expect(Object.fromEntries(parseReviewTransitionContract(plan, "plan_noninteractive"))).toEqual({
+      cannot_start: "synthetic_skip",
+      complete: "continue_final_checks",
+      degraded: "continue_final_checks",
+      intake_failed: "stop",
+      review_failed_persisted: "stop",
+      persistence_failed: "stop",
+      invocation_failed: "stop",
+      mutation_failed: "stop",
+      malformed_started: "stop",
+    })
+    expect(Object.fromEntries(parseReviewTransitionContract(loop, "loop_noninteractive"))).toEqual({
+      cannot_start: "non_converged",
+      invocation_failed: "non_converged",
+      malformed_started: "non_converged",
+      review_failed_persisted: "non_converged",
+      complete: "continue_review_loop",
+      degraded: "continue_review_loop",
+    })
   })
 
   // Split by load-time: the question-tool rules and the dispatch backpressure
@@ -890,6 +1854,11 @@ describe("ce-doc-review contract", () => {
     expect(skill).toContain("`references/dispatch.md`")
     expect(dispatch).toContain("{decision_primer}")
     expect(dispatch).toContain("<prior-decisions>")
+    expect(dispatch).toContain("validated upstream premise")
+    expect(dispatch).toContain("greenfield")
+    expect(dispatch).toContain("design receives all user-facing planning")
+    expect(dispatch).toContain("security receives all security-relevant implementation units")
+
     // Question-tool discovery matches the current list by capability (issue #1522);
     // Claude's ToolSearch select:AskUserQuestion is not the portable path.
     expect(modes).toContain("already in the current tool list")
@@ -899,6 +1868,27 @@ describe("ce-doc-review contract", () => {
     expect(dispatch).toContain("active-subagent limit")
     expect(dispatch).toContain("spawn errors as backpressure, not reviewer failure")
     expect(dispatch).toContain("queue the remainder")
+  })
+
+  test("document review personas consume semantic provenance", async () => {
+    const paths = [
+      "skills/ce-doc-review/references/personas/product-lens-reviewer.md",
+      "skills/ce-doc-review/references/personas/adversarial-document-reviewer.md",
+      "skills/ce-doc-review/references/personas/scope-guardian-reviewer.md",
+      "skills/ce-doc-review/references/personas/design-lens-reviewer.md",
+      "skills/ce-doc-review/references/personas/security-lens-reviewer.md",
+    ]
+    for (const pathName of paths) {
+      const persona = await readRepoFile(pathName)
+      expect(persona, pathName).toContain("product_contract_source:ce-brainstorm")
+      expect(persona, pathName).toContain("product_contract_source:ce-plan-bootstrap")
+      expect(persona, pathName).toContain("validated upstream premise")
+    }
+    const primer = await readRepoFile("skills/ce-doc-review/references/decision-primer.md")
+    const synthesis = await readRepoFile("skills/ce-doc-review/references/synthesis-and-presentation.md")
+    expect(primer).toContain("in `references/dispatch.md`")
+    expect(synthesis).not.toContain("see Unit 7")
+    expect(synthesis).not.toContain("Unit 7 multi-round memory")
   })
 
   // Reproduced on Codex (gpt-5.6-sol), 4/4 runs: a plan whose only storage-related
@@ -1027,6 +2017,10 @@ describe("ce-doc-review contract", () => {
     expect(defer).toContain("Retry")
     expect(defer).toContain("Record the deferral in the completion report only")
     expect(defer).toContain("Convert this finding to Skip")
+    expect(defer).toContain("Record-only is available only when the user explicitly chooses option B")
+    expect(defer).toContain("return control without closing or durably appending the cycle")
+    expect(defer).toContain("A later invocation reviews the current document bytes afresh")
+    expect(defer).not.toContain("default to option B")
 
     // No tracker-detection logic (this is the in-doc defer path, not tracker-defer)
     expect(defer).not.toContain("named_sink_available")

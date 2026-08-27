@@ -263,7 +263,7 @@ Evaluate lazily, at the point the finding would have been presented — do not s
 
 Record each as `withdrawn` in the decision list, noting which decision retired it. Withdrawn is its own completion-report bucket. It carries forward in the decision primer as a rejected-class decision — alongside Skip, Defer, and Acknowledge — **only when a user decision durably settled it**: a settled premise (Skip/Defer) or a user-asserted fact. Those are user judgments that the finding needn't be actioned, so R29 should suppress a round N+1 re-raise since the document itself never changed.
 
-**An Apply-triggered withdrawal never carries forward as rejected-class.** It is a *prediction* that a staged fix will resolve the finding, not a user judgment that it needn't be. The Apply runs only at end-of-walk-through, and its landing is neither certain nor proof of semantic resolution — it can fail outright, or land in the wrong place and leave the withdrawn finding's evidence untouched (R30 verifies the applied fix's own fingerprint, not the withdrawn finding's). So round N+1 re-synthesis, not R29, is the check: if the fix genuinely resolved the finding, fresh personas won't regenerate it against the edited document; if it didn't — whether the Apply failed or landed ineffectively — the finding resurfaces for the user instead of being silently suppressed. When such an Apply fails outright during execution (write error, or the defensive no-fix fallback), also list its reverted withdrawals in the completion report's failure section as returned to scope, so the user sees them in-run rather than only next round.
+**An Apply-triggered withdrawal never carries forward as rejected-class.** It is a *prediction* that a staged fix will resolve the finding, not a user judgment that it needn't be. The Apply runs only at end-of-walk-through, and its landing is neither certain nor proof of semantic resolution — it can fail outright, or land in the wrong place and leave the withdrawn finding's evidence untouched (R30 verifies the applied fix's own fingerprint, not the withdrawn finding's). So round N+1 re-synthesis, not R29, is the check when the edit lands: if the fix genuinely resolved the finding, fresh personas won't regenerate it; if it landed ineffectively, the finding resurfaces. During execution, remove each successfully landed entry from the Apply set immediately so returning to routing cannot replay it. When an Apply fails outright or resolves as Skip/Acknowledged, remove each dependent item from Withdrawn, restore it to the remaining-findings queue in original severity/document order, set the current position to the first restored finding, recompute subsequent positions/counts from that rebuilt queue, and return to per-finding routing before completion. Retain only unresolved or newly chosen Apply entries for the resumed execution pass. The cycle cannot append, report completion, or offer Phase 5 until every restored finding has a final disposition. The failure section names the reverted withdrawal and the failed Apply that returned it to scope.
 
 ---
 
@@ -281,7 +281,7 @@ Walk-through state is **in-memory only**. The orchestrator maintains:
 - A decision list (every answered finding with its action and any metadata like `append_location` for Deferred or `reason` for Skipped)
 - The current position in the findings list
 
-Nothing is written to disk per-decision except the in-doc Open Questions appends (which are external side effects — those cannot be rolled back). An interrupted walk-through (user cancels the prompt, session compacts, network dies) discards all in-memory state. Apply decisions have not been dispatched yet (they batch at end-of-walk-through), so they are cleanly lost with no document changes.
+Nothing is written to disk per-decision except the in-doc Open Questions appends (which are external side effects — those cannot be rolled back). Before end-of-walk-through execution begins, an interruption (user cancels the prompt, session compacts, network dies) discards all in-memory state; staged Apply decisions have not run and are cleanly lost. Once the execution pass begins, every successful edit is an external side effect and remains in the document even if the session is interrupted. Never describe that state as rolled back or cleanly lost. If control resumes with the same in-memory cycle, keep successful entries out of the Apply set and continue from the unresolved entry; if that state is unavailable, stop the interrupted cycle without appending or claiming completion and require a fresh review of the current document bytes.
 
 Cross-session persistence is out of scope. Mirrors `ce-code-review`'s walk-through state rules.
 
@@ -291,17 +291,17 @@ Cross-session persistence is out of scope. Mirrors `ce-code-review`'s walk-throu
 
 After the loop terminates — either every finding has been answered, or the user took `Auto-resolve with best judgment on the rest → Proceed` — the walk-through hands off to the execution phase:
 
-1. **Apply set:** in a single pass, the orchestrator applies every accumulated Apply-set finding's `suggested_fix` to the document. Document edits happen inline via the platform's edit tool — ce-doc-review has no batch-fixer subagent (per scope boundary); the orchestrator performs the single-file edits directly in the document's native format, preserving its existing structure and never inserting markdown syntax into HTML. **Defensive no-fix check:** before dispatching the edit for each Apply-set entry, verify the merged finding carries a `suggested_fix`. If it does not (the decision-time no-fix guard in "Per-finding routing" should prevent this, but treat it as a defensive fallback), skip the edit, record the finding in the completion report's failure section with reason `Apply skipped — no suggested_fix available`, and continue the batch. Do not fail the entire pass because one Apply-set entry lacks a fix.
+1. **Apply set:** in a single pass, the orchestrator applies every accumulated Apply-set finding's `suggested_fix` to the document. Document edits happen inline via the platform's edit tool — ce-doc-review has no batch-fixer subagent (per scope boundary); the orchestrator performs the single-file edits directly in the document's native format, preserving its existing structure and never inserting markdown syntax into HTML. **Defensive no-fix check:** before dispatching the edit for each Apply-set entry, verify the merged finding carries a `suggested_fix`. If it does not (the decision-time no-fix guard in "Per-finding routing" should prevent this, but treat it as a defensive fallback), skip the edit, record the finding as Acknowledged with reason `Apply picked but no suggested_fix available`, and continue. When an actual edit fails, do not record the finding as Applied. Ask Retry / record as Skipped with the exact write error / Stop review. Retry repeats only that edit; Skip resolves the finding without claiming the mutation landed; Stop or no response returns to the orchestrator with an unresolved mutation failure and emits no completion report.
 2. **Defer set:** already executed inline during the walk-through via `references/open-questions-defer.md`. Nothing to dispatch here.
 3. **Skip:** no-op.
 
-After execution completes (or after `Auto-resolve with best judgment on the rest → Cancel` followed by the user working through remaining findings one at a time, or after the loop runs to completion), emit the unified completion report described below.
+After execution completes (or after `Auto-resolve with best judgment on the rest → Cancel` followed by the user working through remaining findings one at a time, or after the loop runs to completion), return the finalized dispositions and edits to `synthesis-and-presentation.md`. That owner completes any eligible durable append before this reference emits the unified completion report. An append failure reports the synthesized result and persistence error without `Review status`, a Ready verdict, `Review complete`, or progression.
 
 ---
 
 ## Unified completion report
 
-Every terminal path of Interactive mode emits the same completion report structure. This covers:
+After `synthesis-and-presentation.md` has closed the cycle's eligible durable append, every successful terminal path of Interactive mode emits the same completion report structure. This covers:
 
 - Walk-through completed (all findings answered)
 - Walk-through bailed via `Auto-resolve with best judgment on the rest → Proceed`
@@ -313,12 +313,12 @@ Every terminal path of Interactive mode emits the same completion report structu
 
 - **Per-finding entries:** for every finding the flow touched, a line with — at minimum — title, severity, the action taken (Applied / Deferred / Skipped / Acknowledged / Withdrawn), the append location for Deferred entries, a one-line reason for Skipped entries (grounded in the finding's confidence anchor or the one-line `why_it_matters` snippet), the acknowledgement reason for Acknowledged entries (e.g., `Apply picked but no suggested_fix available`), and for Withdrawn entries the decision that retired them (e.g., `Resolved by the applied fix on "Scope Boundaries"`).
 - **Summary counts by action:** totals per bucket (e.g., `4 applied, 2 deferred, 2 skipped`). Include an `acknowledged` count when any entries land in that bucket; omit the label when the count is zero.
-- **Failures called out explicitly:** any Apply that failed (e.g., document write error, or the defensive no-fix fallback skipping an Apply-set entry), any Open-Questions append that failed. Failures surface above the per-finding list so they are not missed.
-- **End-of-review verdict:** carried over from Phase 4's Coverage section.
+- **Failures called out explicitly:** recovered Apply attempts and Open-Questions append fallbacks surface above the per-finding list so they are not missed. A failed attempt may reach this report only after the user resolved it as Skip or record-only; an unresolved review-owned mutation failure never reaches the report.
+- **Overall review status and verdict:** only after all review-owned mutation failures are resolved, print `Review status: <complete | degraded>` from the producer-owned reviewer `terminal_status`, then the end-of-review verdict carried over from Phase 4's Coverage section. When status is `degraded`, name the missing required-reviewer coverage before any progression question; a verdict must not read as an unqualified Ready state.
 
 ### Report ordering
 
-Failures first (above the per-finding list), then per-finding entries grouped by action bucket in the order `Applied / Deferred / Skipped / Acknowledged / Withdrawn`, then summary counts, then Coverage (FYI observations, residual concerns), then the verdict. Omit any bucket whose count is zero.
+Failures first (above the per-finding list), then per-finding entries grouped by action bucket in the order `Applied / Deferred / Skipped / Acknowledged / Withdrawn`, then summary counts, then Coverage (FYI observations, residual concerns), then `Review status`, then the verdict. Omit any bucket whose count is zero.
 
 ### Zero-findings degenerate case
 
@@ -329,6 +329,7 @@ No FYI or residual concerns:
 ```
 All findings resolved — 3 fixes applied.
 
+Review status: complete.
 Verdict: Ready.
 ```
 
@@ -337,8 +338,11 @@ FYI or residual concerns remain:
 ```
 All actionable findings resolved — 3 fixes applied. (2 FYI observations, 1 residual concern remain in the report.)
 
+Review status: complete.
 Verdict: Ready.
 ```
+
+For `terminal_status: degraded`, use `Review status: degraded`, name the failed required coverage immediately above it, and qualify the verdict as not fully verified rather than `Ready`.
 
 ---
 

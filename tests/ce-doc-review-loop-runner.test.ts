@@ -22,7 +22,7 @@ describe("ce-doc-review-loop canonical runner", () => {
     expect(workflow).toContain("prefer a direct callable skill mechanism")
     expect(workflow).toContain("host-native child or isolated runner")
     expect(workflow).toContain("invocation adapter, not a substitute")
-    expect(pass1).toContain("exact arguments `mode:non-interactive <snapshot-path>`")
+    expect(pass1).toContain("exact arguments `mode:non-interactive artifact:none <snapshot-path>`")
     expect(pass1).toContain("Once dispatch may have started, never retry")
     expect(pass1).toContain("invocation_execution_failure")
     expect(pass1).not.toMatch(/broker|registry[_ -]mac|same-UID|attacker|quarantine/i)
@@ -36,7 +36,7 @@ describe("ce-doc-review-loop canonical runner", () => {
     expect(pass1).toContain("invocation_adapter_error")
     expect(pass1).toContain("invocation_execution_failure")
     expect(pass1).toContain("output-only handoff text")
-    expect(pass1).toContain("$ce-doc-review")
+    expect(pass1).toContain("/ce-doc-review")
   })
 
   test("keeps accidental-concurrency and producer receipt checks", async () => {

@@ -1,35 +1,28 @@
 # Decision primer — round 2+
 
-Loaded at Phase 2 dispatch only when the current interactive session has already completed at least one review round. Round 1 uses the inline `<prior-decisions>` block in SKILL.md and does not need this file.
+Loaded at Phase 2 dispatch only when the current interactive session has already completed at least one review round. Round 1 uses the inline `<prior-decisions>` block in `references/dispatch.md` and does not need this file. The sibling durable review artifact is the complete history; this primer carries only the minimum current matching state that R29/R30 require.
 
 The primer tells each persona what the user already decided, so round N+1 neither re-surfaces rejected findings nor assumes an applied fix landed correctly.
 
 ## Rendering
 
-Accumulate every prior round's decisions and render them as:
+Render one current entry per still-relevant finding identity, grouped by latest disposition rather than repeating every round:
 
 ```
 <prior-decisions>
-Round 1 — applied (N entries):
+Applied — verify landing (N entries):
 - {section}: "{title}" ({reviewer}, {confidence})
   Evidence: "{evidence_snippet}"
 
-Round 1 — rejected (M entries):
-- {section}: "{title}" — Skipped because {reason}
+Rejected — suppress while evidence still matches (M entries):
+- {section}: "{title}" — {Skipped | Deferred | Acknowledged | user-settled Withdrawn} because {reason}
   Evidence: "{evidence_snippet}"
-- {section}: "{title}" — Deferred to Open Questions because {reason or "no reason provided"}
-  Evidence: "{evidence_snippet}"
-- {section}: "{title}" — Acknowledged without applying because {reason or "no suggested_fix — user acknowledged"}
-  Evidence: "{evidence_snippet}"
-- {section}: "{title}" — Withdrawn because {triggering decision}
-  Evidence: "{evidence_snippet}"
-
-Round 2 — applied (N entries):
-...
 </prior-decisions>
 ```
 
-**Every entry carries an `Evidence:` line.** Synthesis R29 (rejected-finding suppression) and R30 (fix-landed verification) both use an evidence-substring overlap check as part of their matching predicate; without the snippet the orchestrator cannot compute the `>50%` overlap test and falls back to fingerprint-only matching, which either re-surfaces rejected findings or suppresses too aggressively. Use the finding's **first** evidence quote, truncated to ~120 characters on a word boundary, with internal quotes escaped. Remaining evidence entries live in the run artifact and are not needed for the overlap check.
+If later rounds changed the disposition of the same finding identity — normalized section/title plus evidence overlap under the R29/R30 predicate — keep only the latest state. Findings that share a section and title but have materially different evidence remain separate entries. After a complete subsequent synthesis, remove each Applied entry with no matching current finding; retain it across degraded or failed coverage, and let a matching finding follow R30. Remove a rejected entry once materially changed evidence makes it a new concern. The durable sibling artifact retains the complete round-by-round record.
+
+**Every retained entry carries an `Evidence:` line.** Synthesis R29 and R30 use evidence-substring overlap as part of their matching predicate. Use the finding's first evidence quote, truncated to about 120 characters on a word boundary, with internal quotes escaped. Remaining evidence lives in the durable review artifact and is not required in dispatch context.
 
 ## Which actions count as rejected
 

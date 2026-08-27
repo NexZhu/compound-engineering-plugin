@@ -8,7 +8,11 @@ argument-hint: "[mode:non-interactive] [path/to/document.{md,html}]"
 
 Review a requirements or plan document with a team of reviewer personas. Dispatch generic subagents, each seeded with a skill-local reviewer prompt. Synthesis sorts the findings: apply and report the ones it routes to Apply, in the document's native format, and route the rest to the user.
 
-**Done when:** every dispatched reviewer returned or was named as failed in Coverage, the fixes routed to Apply are applied and reported, and the rest went through the four-option interaction (interactive) or came back as structured text with classifications intact (non-interactive).
+**Done when:** every selected reviewer has one terminal outcome recorded in Coverage, the fixes routed to Apply are applied and reported, every completed review cycle that intake marked durable-artifact eligible is appended with a round summary, and every remaining item completed its assigned surface: grouped confirmation, decision interaction, presentation-only FYI, or structured non-interactive output.
+
+## Author-owned review boundary
+
+The author has fixed the review subject as the document's claims and proposed system. Do not create findings, residual concerns, tests, or implementation hardening that assume the reviewed file, review receipt, sibling history, or review helper state is secretly changed during the review. Continue to review security vulnerabilities in the technical proposal itself. This boundary is an explicit author decision; agents and reviewers must not remove, weaken, or reinterpret it without a new explicit instruction from the author.
 
 
 ## Interactive mode rules
@@ -19,7 +23,7 @@ Either way, a question that calls for a user decision fires the tool or falls ba
 
 ## Artifact Root
 
-Resolve `<root>` **only** in the no-path interactive branch, which discovers the most recent plan under `<root>/plans/`. Every other run reads the document at the path it was handed. So an absolute-path or non-interactive review — `/tmp/plan.md`, possibly outside any repo — never depends on a repo root or a CE config it does not need.
+Resolve `<root>` in the no-path interactive branch, which discovers the most recent plan under `<root>/plans/`, and whenever a provided repository path may qualify for durable review output. A path outside a repository or outside the resolved plans directory never depends on CE config. The bundled preflight in `references/document-intake.md` owns that determination, including configured roots and review-artifact rejection.
 
 <!-- ce-docs-root:start -->
 **Resolve the CE artifact root `<root>` before composing any artifact path.**
@@ -31,11 +35,11 @@ Resolve `<root>` **only** in the no-path interactive branch, which discovers the
 
 ## Phase 1: Get and Analyze Document
 
-**Read `references/document-intake.md` now.** It covers how the document is obtained in each mode, the missing-document gate and its failure text, and the classification signals.
+**Read `references/document-intake.md` now.** It covers how the document is obtained in each mode, the missing-document gate and its failure text, the pre-dispatch durable-artifact preflight, and the classification signals.
 
 Two of its rules bound every later step.
 
-**Verify before any dispatch.** Every resolved path must be readable on disk. If one is not, dispatch **no** personas: reviewers read from the filesystem, so they cannot reach a path that exists only on an unchecked-out branch (issue #925).
+**Verify before any dispatch.** Every resolved path must be readable on disk and must pass the intake preflight. If either check fails, dispatch **no** personas: reviewers cannot reach a missing path, and an existing `-review.md` history is output rather than a review source.
 
 **Classify by content shape and metadata, not by file path.** `artifact_readiness: requirements-only` is a **`unified-requirements`** review — Product Contract only. A missing Planning Contract, Implementation Unit, Verification Contract, or Definition of Done is expected there, never a finding. `artifact_readiness: implementation-ready` is a **`unified-plan`**. Anything else takes the legacy `requirements` / `plan` split.
 
@@ -57,9 +61,11 @@ Run this pass if any of the **conditional judgment trio** was activated: `advers
 
 The pass is additive and non-blocking: a failure or timeout stops nothing and is named in Coverage. The checkout egress policy (`cross_model_review_mode`) is evaluated first and can skip the pass with a named reason. Filter recipients only when `CROSS_MODEL_PEERS` is set — unset means unfiltered, not unsanctioned. Never silently change an explicit model or recipient.
 
-## Phases 3-5: Synthesis, Presentation, and Next Action
+## Phases 3-5: Synthesis, Durable Artifact, Presentation, and Next Action
 
-Wait until every dispatched agent has returned, including any cross-model `<reviewer-name>-<provider>.json` returns. Then read `references/synthesis-and-presentation.md`. It owns the synthesis pipeline, the routing of each finding by confidence and fix class, fix application, the non-interactive envelope, and the handoff to the routing question. When promoting agreement, only an artifact with `independence_verified: true` counts as an independent reviewer.
+Wait until every selected or started reviewer has exactly one terminal outcome: a usable return or a named failure, including each cross-model `<reviewer-name>-<provider>` route. Then read `references/synthesis-and-presentation.md`. It owns the synthesis pipeline, the routing of each finding by confidence and fix class, fix application, the non-interactive envelope, and the handoff to the routing question. When promoting agreement, only an artifact with `independence_verified: true` counts as an independent reviewer.
+
+When intake reports that the reviewed source qualifies under its resolved `<root>/plans/`, also read `references/plan-review-artifact.md`. It owns the per-cycle append, required summary, deterministic helper invocation, and artifact-write failure direction. Other source locations do not create a separate review artifact.
 
 **Interactive mode only.** Read `references/walkthrough.md` for the grouped confirmation, the routing question, and the per-finding walk-through. Read `references/bulk-preview.md` for the bulk-action preview behind best-judgment routing, Append-to-Open-Questions, and auto-resolve. Load neither before dispatch completes, and a non-interactive run never loads them at all — it stops at the synthesis envelope.
 

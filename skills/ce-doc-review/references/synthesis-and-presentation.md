@@ -13,6 +13,7 @@ Check each agent's returned JSON against the findings schema:
 - Note the agent name for any malformed output in the Coverage section
 
 **Do not narrate remap / validation diagnostics to the user.** Schema-drift notes ("persona X returned unknown enum Y, remapped to Z"), persona-prompt-drift commentary, and other validator-internal diagnostics are maintainer-facing information. They do not belong in the Phase 4 output the user reads. If a persona's output is malformed, the only user-visible consequence is a Coverage-row annotation (e.g., the persona shows fewer findings or a `malformed` marker). Everything else stays internal.
+- Drop findings and residual concerns about the integrity of the review mechanism itself: the reviewed file being secretly changed between phases, forged intake receipts, replaced sibling review artifacts, or manipulation of the helper's own paths, links, locks, and temporary files. Do not route them to FYI. Continue to surface security flaws in the technical proposal described by the document.
 
 ### 3.2 Confidence Gate (Anchor-Based)
 
@@ -201,6 +202,12 @@ Do NOT drop residual/deferred items that introduce genuinely new signal (a conce
 
 Run this pass on the merged set across all personas. Record the count dropped as a Coverage footnote line when non-zero: `Restated: N (residual/deferred items suppressed as duplicates of actionable findings)`. Ordering: footnotes appear in the sequence `Dropped:`, `Restated:` below the Coverage table, each on its own line. Omit any footnote whose count is zero.
 
+### 3.10 Finalize reviewer outcome before presentation
+
+After the final materialized reviewer roster is known, derive one producer-owned `terminal_status` for every mode and use that same value in the caller receipt, interactive completion report, and durable round payload. Every Phase-2-selected local persona remains in `selected_reviewers` and `required_reviewers` even if its invocation never starts or never returns usable output; record its terminal failure. Optional cross-model routes enter `selected_reviewers` only when they actually start. `complete` means every required reviewer completed; selected optional failures do not affect terminal status. `degraded` means at least one usable reviewer return exists but a required reviewer failed. `failed` means no reviewer produced a usable return. Every started reviewer has exactly one terminal outcome: membership in `completed_reviewers` when its return is usable, or a named `failed`, `timed_out`, `died_without_result`, `malformed`, or `unparseable` entry in `failed_reviewers`, never both. A gated optional peer route that never started is not selected.
+
+When `terminal_status == failed`, do not enter Phase 4 Apply, presentation, routing, or the unified Ready completion report. Build a parseable markerless `failed` receipt with `reviewed_fingerprint`, `result_fingerprint` equal to the unchanged reviewed bytes, the complete `selected_reviewers`, `required_reviewers`, empty `completed_reviewers`, structured `failed_reviewers`, `document_changing_fixes: 0`, and `terminal_status: failed`; omit both success markers. Build failed-cycle detail naming reviewer failures, persist that cycle when eligible, then emit the receipt and report that no reviewer produced a usable return. Stop without `Review complete` or progression. On persistence failure, also name the intended artifact path and helper error. This branch owns failed review completion in both modes.
+
 ## Phase 4: Apply and Present
 
 **Rendering floor (applies to every finding, every mode — read before rendering anything).** Read
@@ -228,6 +235,8 @@ Apply each edit in the document's native format and preserve its existing struct
 
 List every applied fix in the output summary so the user can see what changed. Use enough detail to convey the substance of each fix (section, what was changed, reviewer attribution). This is especially important for fixes that add content — the user should not have to diff the document to understand what the review did.
 
+**Document-mutation failure gate.** A review-owned mutation is not Applied until the edit succeeds. In interactive mode, an Apply write failure must offer Retry, record the finding as Skipped with the exact write error, or stop the review. Retry repeats only that edit; Skip resolves the disposition without claiming the change landed; Stop or no response returns control without closing or appending the cycle, without a completion report, `Review complete`, or progression. In non-interactive mode, any `safe_auto` write failure is a started invocation execution failure: preserve the synthesized findings, name the exact edit error, and return without durable append or a successful terminal envelope. Only cycles with no unresolved review-owned mutation failure continue to durable append and success reporting.
+
 ### Route Remaining Findings
 
 After the applied changes land, the rest split by the route 3.7 assigned — not by `autofix_class`:
@@ -254,7 +263,9 @@ recommendation, so they render as a single line under the token policy, not the 
 consequence / concern / question, and for an obligation the consequence plus its change as intent. A line whose only description of a referenced item is a bare identifier — of any class — is
 not acceptable rendered output.
 
-**Non-interactive mode:** Do not use interactive question tools. Output all findings as a structured text envelope the caller can parse. Internal enum values (`safe_auto`, `gated_auto`, `manual`, `FYI`) stay in the schema and synthesis prose; the envelope below uses user-facing vocabulary — "fixes", "Proposed fixes", "Decisions", "FYI observations" — so non-interactive output reads the same way interactive output does. Compute the document's SHA-256 immediately before persona dispatch and again after all applied fixes. The caller receipt is mandatory even when every list is empty; do not omit fields. `selected_reviewers` is the final materialized roster, including started cross-model reviewers. `required_reviewers` contains every selected in-process reviewer; started cross-model reviewers remain optional unless this producer explicitly marks one required. `completed_reviewers` contains only usable returns. Put every selected reviewer absent from that list in `failed_reviewers` with `failed`, `timed_out`, or `malformed`. `document_changing_fixes` is the number of `Applied N fixes` entries listed below — one per applied `safe_auto` finding — so a caller can reconcile the count against the entries. Derive terminal status from required coverage: `complete` means every required reviewer completed and no required reviewer failed; selected optional failures do not affect terminal status. `degraded` means at least one usable reviewer return exists but a required reviewer failed; `failed` means no reviewer produced a usable return. If the canonical workflow fails before reviewer dispatch, return its pre-dispatch failure shape instead of fabricating this receipt.
+For `complete` and `degraded`, use the finalized reviewer roster and `terminal_status` from Phase 3.10 throughout the output below.
+
+**Non-interactive mode:** Do not use interactive question tools. First synthesize all envelope fields and detail text in memory without emitting the terminal envelope. If any `safe_auto` write failed, return without durable append or a successful terminal envelope as required by the document-mutation gate above. Otherwise, when intake marked the source eligible, append that exact cycle through `references/plan-review-artifact.md`; an append failure changes the run to failed artifact persistence, is reported with the intended path and helper error, and emits no successful `Review complete` marker. After a successful append, or for an ineligible source, output all findings as the structured text envelope below. Internal enum values (`safe_auto`, `gated_auto`, `manual`, `FYI`) stay in the schema and synthesis prose; the envelope uses user-facing vocabulary — "fixes", "Proposed fixes", "Decisions", and "FYI observations" — and the parsed caller fields below.
 
 Two things about the template that follows. **Nothing in the batch has been confirmed here** — this mode asks no questions, so the obligations and proposed fixes are returned *awaiting* a confirmation the caller must obtain. Wording that reports them as already confirmed invites a caller, or a user reading over its shoulder, to treat unapplied and unapproved changes as accepted. And **the fence is the output**: on a document with no implementation units, title the obligations section "Entailed corrections" and use the section name as each group heading — do not emit that instruction, or any other bracketed note, into the envelope the caller parses.
 
@@ -266,7 +277,7 @@ Caller receipt:
 - selected_reviewers: [<all selected local and cross-model reviewer names>]
 - required_reviewers: [<selected in-process reviewer names>]
 - completed_reviewers: [<reviewers with usable returns>]
-- failed_reviewers: [<reviewer + failed, timed_out, or malformed status; empty when none>]
+- failed_reviewers: [<reviewer + failed, timed_out, died_without_result, malformed, or unparseable status; empty when none>]
 - document_changing_fixes: <N>
 - terminal_status: <complete | degraded | failed>
 
@@ -350,7 +361,7 @@ This rule runs at synthesis time, not at the persona level. Personas have a soft
 
 ### R30 Fix-Landed Matching Predicate
 
-When the orchestrator is running round 2+ on the same document (see Unit 7 multi-round memory), synthesis verifies that prior-round Applied findings actually landed. For each current-round finding whose `normalize(section) + normalize(title)` fingerprint matches a prior-round Applied finding, branch by evidence overlap. This fingerprint is round-to-round memory's own key — 3.3 merges by reasoning and has no fingerprint to share — and it works here because both rounds' findings are stored records with stable section and title fields:
+When the orchestrator is running round 2+ on the same document with the multi-round state from `references/decision-primer.md`, synthesis verifies that prior-round Applied findings actually landed. For each current-round finding whose `normalize(section) + normalize(title)` fingerprint matches a prior-round Applied finding, branch by evidence overlap. This fingerprint is round-to-round memory's own key — 3.3 merges by reasoning and has no fingerprint to share — and it works here because both rounds' findings are stored records with stable section and title fields:
 
 - **Strong match — evidence overlap >50% with the prior-round evidence: fix-landed regression.** The current-round finding is quoting the same problematic text the prior-round fix was supposed to remove. Flag as "fix did not land" in the report rather than surfacing as a new finding. Include the prior-round finding's title and the current-round persona's evidence so the user can see why the verification flagged it.
 
@@ -360,9 +371,11 @@ When the orchestrator is running round 2+ on the same document (see Unit 7 multi
 
 - **Section renames count as different locations.** If the section name has changed between rounds (edit introduced a heading rename), treat the new section as a different location and the current-round finding as new — neither branch fires.
 
-- **No fingerprint match:** not a verification candidate; the finding flows through normally to 3.3 dedup and onward routing.
+- **No fingerprint match for a current finding:** that finding is not a verification candidate and flows through normally to 3.3 dedup and onward routing.
 
-This rule prevents two failure modes: (1) regressions where a fix didn't actually land, and (2) persona over-emission where a round-{N+1} reviewer correctly observes a prior-round resolution and emits a non-actionable "already addressed" finding. The persona-side guidance in `subagent-template.md` ("Do not emit findings to note prior-round resolutions") is the primary defense; this rule is the synthesis backstop.
+After a **complete** subsequent synthesis, retire each prior Applied primer entry that has no matching current finding: full required coverage found no recurrence, which is the ordinary successful landing signal when personas correctly avoid emitting resolution observations. Retain unmatched Applied entries across `degraded` or `failed` rounds because incomplete coverage cannot verify landing. Entries with a matching current finding remain governed by the strong/weak branches above.
+
+These rules prevent three failure modes: regressions where a fix did not land, persona over-emission of an "already addressed" finding, and stale verification state that survives after a complete round found no recurrence.
 
 ### Protected Artifacts
 
@@ -370,23 +383,27 @@ During synthesis, discard any finding that recommends deleting or removing a CE 
 
 ## Phase 5: Next Action — Terminal Question
 
-**Non-interactive mode:** Return "Review complete" immediately. Do not ask questions. The caller receives the text envelope from Phase 4 and handles any remaining findings.
+Before any interactive completion report or Phase 5 question, require that no review-owned mutation failure remains unresolved, then complete the current cycle's durable append when intake marked the source eligible. The append receipt closes this round exactly once. If the append fails, report the already-synthesized review result, intended artifact path, and exact helper error, then return control immediately without `Review status`, a Ready verdict, the successful `Review complete` marker, or a Phase 5 question. Do not proceed to another review cycle. After successful append, emit the unified completion report from `references/walkthrough.md`, then ask the terminal question. Non-interactive mode already appended before emitting its Phase 4 envelope and does not append again here.
 
-**Interactive mode:** fire the terminal question using the host's blocking question tool already in the current tool list (match by capability, not by a host-specific name). Presence in the current tool list is proof the tool exists; never call a user-facing question tool to discover whether it exists. If a matching tool is listed but unloaded, use the host's tool-discovery primitive to load that capability — do not search for another host's tool name. Fall back to numbered options on the host's user-visible chat surface only when no such tool is in the list or a real question call errors. Never silently skip the question. This question is distinct from the mid-flow routing question (`references/walkthrough.md`) — the routing question chooses *how* to engage with findings, this one chooses *what to do next* once engagement is complete. Do not merge them.
+Failed reviews were completed by Phase 3.10 before Phase 4 and never reach this phase.
 
-**Stem:** `Apply decisions and what next?`
+**Non-interactive mode:** return immediately after the successfully emitted Phase 4 envelope. Do not ask questions.
 
-**Options (three by default; two in the zero-actionable case):**
+**Interactive mode:** after the append succeeds or intake marked the source ineligible, and only when `terminal_status != failed`, fire the terminal question using the host's blocking question tool already in the current tool list (match by capability, not by a host-specific name). Presence in the current tool list is proof the tool exists; never call a user-facing question tool to discover whether it exists. If a matching tool is listed but unloaded, use the host's tool-discovery primitive to load that capability — do not search for another host's tool name. Fall back to numbered options on the host's user-visible chat surface only when no such tool is in the list or a real question call errors. Never silently skip the question. This question is distinct from the mid-flow routing question (`references/walkthrough.md`): the routing question decides how to handle findings, while this one decides what to do after those decisions and edits are complete.
 
-When `fixes_applied_count > 0` (at least one applied fix or Apply decision has landed this session):
+**Stem:** `What next?`
+
+**Options:**
+
+When at least one review-owned fix landed in the **current cycle**, re-review remains available because this cycle changed the document. Earlier-cycle or merely session-wide fixes do not qualify: if the just-finished cycle made no review-owned change, it already reviewed the current bytes and the no-fix menu below applies.
 
 ```
-A. Apply decisions and proceed to <next stage>
-B. Apply decisions and re-review
+A. Proceed to <next stage>
+B. Re-review the updated document
 C. Exit without further action
 ```
 
-When `fixes_applied_count == 0` (zero-actionable case, or the user took routing option D / every walk-through decision was Skip):
+When no review-owned fix landed:
 
 ```
 A. Proceed to <next stage>
@@ -400,7 +417,7 @@ The `<next stage>` substitution uses the document classification from Phase 1. R
 - `unified-plan` (implementation-ready unified plan) → `ce-work`
 - `plan` (legacy implementation plan) → `ce-work`
 
-**Label adaptation:** when no decisions are queued to apply, the primary option drops the `Apply decisions and` prefix — the label should match what the system is doing. `Apply decisions and proceed` when fixes are queued; `Proceed` when nothing is queued.
+The terminal question is mutation-free: all review decisions have already executed and the durable append has already closed the cycle. No option applies or reapplies a document edit. Current-cycle landed-fix count controls only whether re-review is useful.
 
 **Caller-context handling (implicit):** the terminal question's "Proceed to <next stage>" option is interpreted contextually by the agent from the visible conversation state. When `ce-doc-review` is invoked from inside another skill's flow (e.g., `ce-brainstorm` Phase 4 re-review, `ce-plan` phase 5.3.8), the agent does not fire a nested `ce-plan` or `ce-work` dispatch — it returns control to the caller's flow which continues its own logic. When invoked standalone, "Proceed" dispatches the appropriate next skill. No explicit caller-hint argument is required; if this implicit handling proves unreliable in practice, an explicit `nested:true` flag can be added as a follow-up.
 
@@ -408,16 +425,17 @@ The `<next stage>` substitution uses the document classification from Phase 1. R
 
 After 2 refinement passes, recommend completion — diminishing returns are likely. But if the user wants to continue, allow it; the primer carries all prior-round decisions so later rounds suppress repeat findings cleanly.
 
-Return "Review complete" as the terminal signal for callers, regardless of which option the user picked.
+
+The terminal return is parseable and preserves the user's choice. `Proceed to <next stage>` returns `terminal_action: proceed` followed by `Review complete`; a nested caller continues its own next-stage flow, while a standalone invocation dispatches the classified next skill. `Exit without further action` returns `terminal_action: exit` followed by `Review complete` and ends without caller-menu or next-stage progression. `Re-review the updated document` returns no terminal marker yet: the durable append has closed the current cycle. Before clearing anything, materialize or merge the completed cycle's Applied and rejected-class dispositions into the decision primer using `references/decision-primer.md`; this creates the first primer on the Round 1 -> Round 2 transition and refreshes it later. Then carry forward only that primer and the refinement-pass count; clear the prior cycle's findings, dispositions, Apply/decision sets, applied/failure lists, reviewer roster/outcomes, terminal status, counts, fingerprints, cycle ID, payload, append receipt, and current-cycle landed-fix count before dispatching the next cycle. Only that later cycle's eventual Proceed or Exit emits the caller-visible terminal action and `Review complete`.
 
 ## What NOT to Do
 
 - Do not rewrite the entire document
 - Do not add new sections or requirements the user didn't discuss
 - Do not over-engineer or add complexity
-- Do not create separate review files or add metadata sections
+- Do not create a separate review file unless the source qualifies for the durable plan-review artifact owned by `references/plan-review-artifact.md`; never create review files for other document locations
 - Do not modify caller skills (ce-brainstorm, ce-plan, or external plugin skills that invoke ce-doc-review)
 
 ## Iteration Guidance
 
-On subsequent passes, re-dispatch personas with the multi-round decision primer (see Unit 7) and re-synthesize. Fixed findings self-suppress because their evidence is gone from the current doc; rejected findings are handled by the R29 pattern-match suppression rule; applied-fix verification uses the R30 matching predicate above. If findings are repetitive across passes after these mechanisms run, recommend completion.
+On subsequent passes, re-dispatch personas with the multi-round decision primer in `references/decision-primer.md` and re-synthesize. Fixed findings self-suppress because their evidence is gone from the current doc; rejected findings are handled by the R29 pattern-match suppression rule; applied-fix verification uses the R30 matching predicate above. If findings are repetitive across passes after these mechanisms run, recommend completion.

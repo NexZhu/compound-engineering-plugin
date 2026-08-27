@@ -16,7 +16,7 @@ It is the sibling of `/ce-code-review` for the docs side. It is not a verdict. U
 |----------|--------|
 | What does it do? | Selects reviewer personas from the doc, dispatches them in parallel, applies mechanical fixes, and routes remaining findings |
 | When to use it | After a requirements-only plan lands, after `ce-plan` writes or enriches a plan, or any time you want structured findings on a planning doc |
-| What it produces | An updated markdown or HTML doc with mechanical fixes applied in its native format, plus structured handling of proposed fixes and decisions |
+| What it produces | An updated markdown or HTML doc with mechanical fixes applied in its native format, structured handling of proposed fixes and decisions, and a sibling `-review.md` history when the source is under the configured `<root>/plans/` |
 | Modes | Interactive (direct invoke, or a caller's follow-up option). Non-interactive (default when `ce-plan` chains it) |
 
 ---
@@ -71,6 +71,15 @@ Document review is harder than code review in specific ways:
 
 ---
 
+### Author decision: review the proposal, not covert mutation of the review
+
+The review subject is the document's claims and the technical system it proposes. `ce-doc-review` does not create findings based on someone secretly changing the reviewed file between phases, forging review receipts, replacing the sibling review history, or manipulating the review helper's own state. Those scenarios are outside this skill's review model.
+
+This does **not** reduce the security lens. Authentication, authorization, input handling, sensitive-data exposure, credential handling, trust boundaries, and other vulnerabilities in the proposed technical design remain fully in scope.
+
+This boundary is an explicit author decision and part of the skill contract. Agents and reviewers must not remove, weaken, broaden, or reinterpret it unless the author explicitly changes the decision.
+
+
 ## What Makes It Novel
 
 ### Doc-content-aware persona selection
@@ -100,6 +109,19 @@ After personas return, synthesis validates, drops unanchored findings, deduplica
 
 The output is one consolidated set, not every persona's raw list.
 
+### Durable review history for plans
+
+When the reviewed source is a repository document under its configured artifact root's `plans/` directory, the skill persists the synthesized review beside it. With the default root:
+
+- `docs/plans/checkout-plan.md` -> `docs/plans/checkout-plan-review.md`
+- `docs/plans/2026-08-25-auth-plan.html` -> `docs/plans/2026-08-25-auth-plan-review.md`
+
+If `docs_root: project-docs` is configured, the same rule applies under `project-docs/plans/`. A `*-review.md` history cannot itself be reviewed as a plan source.
+
+The review file is append-only across review cycles. Every completed synthesis/decision cycle adds a numbered `Round N` section with a required summary covering status, applied changes, proposed fixes, decisions, FYI observations, and reviewer coverage. Choosing **Re-review the updated document** persists the current round before the next reviewer cycle begins. Later rounds preserve earlier rounds verbatim and append to the same file. Complete, degraded, failed, and zero-finding cycles all receive summaries.
+
+If the artifact invocation returns a non-zero exit, no receipt, or semantically invalid receipt, the result is ambiguous because atomic replacement can precede response delivery. The skill retries the exact same cycle once; the retry recognizes a committed cycle before mutable source/configuration gates, and a matching idempotent receipt closes it successfully. Only a second failure becomes review-history persistence failure. The review result remains available in chat or the non-interactive envelope, the skill reports the intended artifact path and error, and it does not claim full completion or begin another re-review cycle. Reviews outside the configured plans directory keep the existing chat or envelope output and create no separate review file.
+
 ### Decision primer
 
 When you run multiple rounds in the same session, the primer carries forward what was applied vs rejected:
@@ -118,7 +140,7 @@ After mechanical fixes land and the grouped confirmation is answered, remaining 
 | Review each finding one by one | Step through each decision. Apply, skip, defer to Open Questions, or auto-resolve the rest |
 | Auto-resolve with best judgment | Applies what it judges safe. You review a bulk preview before it commits |
 | Append to Open Questions | All remaining findings deferred to the doc's `Deferred / Open Questions` section as a batch |
-| Report only | No further edits. Report stays in chat |
+| Report only | No further plan edits. Findings remain in the current round's report and, for a source under the configured `<root>/plans/`, in its sibling review-history file |
 
 The walk-through itself supports an "auto-resolve the rest" escape mid-flow. Bulk actions show a preview (section, title, action, brief rationale) before anything lands.
 
@@ -136,6 +158,11 @@ Non-interactive requires a path and errors rather than guessing. Interactive is 
 ### Coverage, settled decisions, and the rendering floor
 
 The output names which personas ran, which were activated by what signals, and whether any failed or timed out.
+Interactive completion reports expose the producer-owned review status. `degraded` names the missing required-reviewer coverage and never presents an unqualified Ready verdict before progression.
+
+Review-owned document mutations must also settle before success reporting. An interactive edit failure offers Retry, record the finding as Skipped, or stop; a non-interactive safe-auto write failure stops as invocation execution failure. An unresolved mutation failure never appends a completed cycle, emits `Review complete`, reports Ready, or offers progression.
+
+Interactive returns preserve the terminal choice: `terminal_action: proceed` accompanies `Review complete` when the caller or standalone flow should continue, while `terminal_action: exit` ends without further routing. Choosing Re-review starts the next internal cycle after the current append and emits no caller-visible terminal action until that later cycle ends.
 
 Decisions you examined and settled carry a `session-settled:` annotation. The safe-auto pass never strips it. A persona that wants to challenge a settled decision must frame the challenge as infeasibility, not preference, and it is never auto-applied.
 
@@ -202,6 +229,7 @@ Skip `ce-doc-review` when:
 - **No path:** `/ce-doc-review` asks which doc to review, or auto-finds the most recent file in the project's plans directory
 - **Non-interactive:** `/ce-doc-review mode:non-interactive docs/plans/.../plan.md` returns structured findings without prompts
 
+For a source under the configured `<root>/plans/`, both interactive and non-interactive modes append the completed round to the sibling `-review.md` history.
 ---
 
 ## Reference

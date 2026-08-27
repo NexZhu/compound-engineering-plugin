@@ -1024,7 +1024,7 @@ fi</code></pre>
       <tr><td>工作量上限</td><td><code>max-work-units:N</code> 默认 16；N 必须是大于等于 2 的整数，且不设上限</td><td>Wave 0 之前清楚失败</td><td><code>input: invalid_max_work_units</code></td></tr>
       <tr><td>文件格式</td><td>只审查 Markdown</td><td>HTML 或其他格式不运行协议和子技能</td><td><code>input: unsupported_document_format</code></td></tr>
       </tbody></table></div>
-      <aside class="callout callout-warn"><svg class="callout-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warn"/></svg><div class="callout-body"><p class="callout-title">参数转发：只剥循环自己的参数</p><p>调用 <code>ce-doc-review</code> 前，剥掉 <code>max-work-units:N</code> 和调用者给的文档路径；但<strong>必须始终传</strong> <code>mode:non-interactive</code> 和临时快照路径。把 <code>mode:non-interactive</code> 一起剥掉会让每一轮变成交互式，破坏整个循环的前提。</p></div></aside>
+      <aside class="callout callout-warn"><svg class="callout-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warn"/></svg><div class="callout-body"><p class="callout-title">参数转发：只剥循环自己的参数</p><p>调用 <code>ce-doc-review</code> 前，剥掉 <code>max-work-units:N</code> 和调用者给的文档路径；但<strong>必须始终传</strong> <code>mode:non-interactive artifact:none</code> 和临时快照路径。<code>artifact:none</code> 只用于循环拥有的一次性快照，禁止生成相邻的持久审查历史。</p></div></aside>
 
       <h2 id="workflow">完整工作流</h2>
       <p>先从当前 <code>SKILL.md</code> 所在目录解析 <code>references/loop-protocol.md</code> 和 <code>scripts/loop-state.mjs</code>。正式审查只走一条合格路线：优先宿主直接可调用技能机制；不可用时，可用一个宿主原生 child/isolated runner 加载并调用正式 <code>ce-doc-review</code>。runner 只是调用适配器，不能复制 prompt、角色或审查流程。<code>/ce-doc-review</code> 与 <code>$ce-doc-review</code> 仍只是输出给用户的交接文本。</p>
@@ -1045,7 +1045,7 @@ flowchart TD
       </pre><figcaption class="diagram-caption">校验失败的轮次也要消耗一个工作单元，因此熔断器一定会生效。</figcaption></figure>
       <div class="timeline">
       <article class="step"><div class="step-num">0</div><div class="step-body"><h3>Wave 0：冻结输入并建立覆盖模型</h3><p>冻结原始 Markdown 字节并记录指纹。盘点所有规范性陈述、明确要求、合同、交叉引用和证明义务。只有当它们共享同一权威来源、生命周期和证明边界时，文档才算单合同；否则算多合同。</p><p>始终建立 Contract Matrix，把每个盘点项映射到单元格；任何未映射项都是阻塞项。多合同文档还要建立 Change-Impact Graph、稳定纵向切片和证明义务；单合同文档在出现跨合同边或相邻修复影响时再补这些结构。</p></div></article>
-      <article class="step"><div class="step-num">1</div><div class="step-body"><h3>Pass 1：在一次性快照上调用正式技能</h3><p>精确调用 <code>ce-doc-review mode:non-interactive &lt;snapshot-path&gt;</code>。优先直接 callable route；否则只允许一个加载正式技能的宿主原生 runner。验证完整 opening/closing marker 和 producer-owned 收据：<code>reviewed_fingerprint</code>、<code>result_fingerprint</code>、<code>selected_reviewers</code>、<code>required_reviewers</code>、完成/失败结果、修复数量、终态和修复归属。<code>required_reviewers</code> 必须是 selected 的子集，不能根据名字猜必需性。提交前重新计算快照和产品指纹，任何不一致都丢弃结果。</p></div></article>
+      <article class="step"><div class="step-num">1</div><div class="step-body"><h3>Pass 1：在一次性快照上调用正式技能</h3><p>精确调用 <code>ce-doc-review mode:non-interactive artifact:none &lt;snapshot-path&gt;</code>。优先直接 callable route；否则只允许一个加载正式技能的宿主原生 runner。验证 producer-owned 收据；<code>complete</code>/<code>degraded</code> 还必须有 opening/closing marker，<code>failed</code> 必须是无成功 marker 的可解析失败收据。</p></div></article>
       <article class="step"><div class="step-num">2</div><div class="step-body"><h3>Pass 2：按缺陷家族集中修复</h3><p>只处理引用证据和章节标题仍与已验证结果快照相符的问题。每个缺陷家族开始前，确认产品路径仍匹配最新指纹；在一次性快照中暂存机械性改动，并记录完整前后差异。</p><p>只有保持产品行为、范围、优先级和既定决定不变的证据支持型机械改动可以自动提交。涉及行为、范围、优先级、产品形态或既定决定的差异必须由用户明确决定。提交后重新计算指纹，并刷新或重验全部适用覆盖工件。</p></div></article>
       <article class="step"><div class="step-num">3</div><div class="step-body"><h3>后续轮次：先关邻域，再做全量门禁</h3><p>先用聚焦证据检查关闭受影响切片及图上相连的邻居，然后在新的临时快照上运行正式的全量 <code>ce-doc-review</code> 门禁。正式子技能没有“只审一个切片”的调用契约，局部检查不能冒充正式审查轮次。</p></div></article>
       <article class="step"><div class="step-num">4</div><div class="step-body"><h3>最终门禁</h3><p>按 <code>references/loop-protocol.md</code> 的「最终收敛门禁」执行。通常需要一份全新的全量临时快照审查；如果 Pass 1 一处修复都没应用，它已经审过最终字节，可直接充当门禁。只要结果指纹不是那个未变化的最终指纹，就开启一轮修复周期，并要求再做一次最终审查。</p></div></article>
@@ -1067,7 +1067,7 @@ Open contract cells: &lt;list&gt;
 Unreviewed remediation neighborhoods: &lt;list&gt;
 Reviewer coverage gaps: &lt;list&gt;
 loop_protocol: &lt;available, unavailable + reason, or not_run&gt;
-ce-doc-review: &lt;complete, integrity_failure, skill_unreachable, invocation_adapter_error, invocation_execution_failure, or not_run&gt;
+ce-doc-review: &lt;complete, degraded, failed, integrity_failure, skill_unreachable, invocation_adapter_error, invocation_execution_failure, or not_run&gt;
 Unresolved decisions: &lt;list&gt;
 Next bounded wave: &lt;slice + graph-connected neighbors + required ce-doc-review gate; the copyable ce-doc-review handoff when the skill is unreachable or the invocation adapter fails; or the corrected invocation when Input is not valid or loop_protocol is not available&gt;</code></pre>
 

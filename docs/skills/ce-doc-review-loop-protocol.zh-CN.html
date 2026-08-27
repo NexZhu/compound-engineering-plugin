@@ -1033,9 +1033,9 @@ flowchart LR
       <div class="timeline">
       <article class="step"><div class="step-num">1</div><div class="step-body"><h3>再次核对产品指纹</h3><p>把产品路径的指纹与冻结指纹比较，然后创建内容完全相同的一次性快照。</p></div></article>
       <article class="step"><div class="step-num">2</div><div class="step-body"><h3>选择唯一正式调用路线</h3><p>优先直接 callable skill；不可用时使用一个宿主原生 child/isolated runner，并要求它加载正式 <code>ce-doc-review</code>、继承项目/工作树上下文、访问相同快照并返回完整响应。runner 只是调用适配器。</p></div></article>
-      <article class="step"><div class="step-num">3</div><div class="step-body"><h3>派发前资格检查</h3><p>确认正式技能身份、精确参数 <code>mode:non-interactive &lt;snapshot-path&gt;</code>、快照可见性、项目/工作树上下文、工具权限和完整响应通道。无路线时是 <code>skill_unreachable</code>；slash/dollar 解析误用是 <code>invocation_adapter_error</code>，交接文本不得执行。</p></div></article>
+      <article class="step"><div class="step-num">3</div><div class="step-body"><h3>派发前资格检查</h3><p>确认正式技能身份、精确参数 <code>mode:non-interactive artifact:none &lt;snapshot-path&gt;</code>、快照可见性、项目/工作树上下文、工具权限和完整响应通道。<code>artifact:none</code> 表示调用方拥有一次性快照并禁止相邻持久审查文件。无路线时是 <code>skill_unreachable</code>；slash/dollar 解析误用是 <code>invocation_adapter_error</code>，交接文本不得执行。</p></div></article>
       <article class="step"><div class="step-num">4</div><div class="step-body"><h3>只派发一次</h3><p>若能证明尚未派发，可选择另一条已合格路线；一旦可能已开始，绝不重试、并行调用或切换路线。运行、超时、响应缺失/截断、传输、实际技能/参数和 framing 错误都是 <code>invocation_execution_failure</code>。</p></div></article>
-      <article class="step"><div class="step-num">5</div><div class="step-body"><h3>验证 producer-owned 收据与字节</h3><p>要求 opening/closing marker、两个指纹、<code>selected_reviewers</code>、<code>required_reviewers</code>、完成/失败结果、修复数量、终态和 Applied-fix 归属。required 必须是 selected 子集，不能从名称推断。重新计算快照与产品指纹；任何不一致都是完整性失败，不能修改产品。</p></div></article>
+      <article class="step"><div class="step-num">5</div><div class="step-body"><h3>验证 producer-owned 收据与字节</h3><p>所有终态都要求两个指纹、<code>selected_reviewers</code>、<code>required_reviewers</code>、完成/失败结果、修复数量、终态和 Applied-fix 归属。<code>complete</code>/<code>degraded</code> 还要求 opening/closing marker；<code>failed</code> 要求无成功 marker 的可解析失败收据。required 必须是 selected 子集，不能从名称推断。重新计算快照与产品指纹；任何不一致都是完整性失败，不能修改产品。</p></div></article>
       <article class="step"><div class="step-num">6</div><div class="step-body"><h3>不要重做审查引擎职责</h3><p>文档分类、角色选择、审查派发、汇总、发现分层和 <code>safe_auto</code> 修复都由正式 <code>ce-doc-review</code> 负责。</p></div></article>
       <article class="step"><div class="step-num">7</div><div class="step-body"><h3>更新覆盖台账</h3><p>把返回发现与 Contract Matrix 及适用的 Change-Impact Graph 对齐。如果验证后的结果字节发生变化，就按新指纹刷新或重验全部覆盖工件。旧快照上的发现、零发现结论、证明结果和剩余风险在重验前都已过期。</p></div></article>
       </div>
@@ -1043,8 +1043,8 @@ flowchart LR
       <h3 id="failure-classes">一次轮次失败的两种类别</h3>
       <p>它们的提交行为完全不同，必须分开判断。<strong>可选跨模型同伴失败两类都不属于</strong>：除非正式技能把它标为必需，否则只作报告。</p>
       <div class="table-wrap"><table><thead><tr><th>类别</th><th>触发条件</th><th>提交行为</th></tr></thead><tbody>
-      <tr><td><strong>完整性失败</strong></td><td>指纹不一致、有无归属的 hunk、修复数量不符、收据缺字段、终止状态非 <code>complete</code>、产品路径已被改动</td><td>字节不可信：丢弃临时快照和本轮发现，<strong>绝不碰产品路径</strong></td></tr>
-      <tr><td><strong>覆盖缺口</strong></td><td><code>selected_reviewers</code> 里任何必需的进程内审查者<strong>没有出现在 <code>completed_reviewers</code> 中</strong>——不论什么原因、也不论它是否出现在 <code>failed_reviewers</code> 里——而上面所有完整性条件都成立</td><td>可以提交已验证字节，但这一轮不是干净轮次：记入运行状态和 <code>Reviewer coverage gaps</code>，<strong>永远不能用来满足最终门禁</strong></td></tr>
+      <tr><td><strong>完整性失败</strong></td><td>指纹不一致、有无归属的 hunk、修复数量不符、收据缺字段、审查者集合自相矛盾，或 <code>complete</code>/<code>degraded</code>/<code>failed</code> 终态与实际完成和失败结果不一致</td><td>字节不可信：丢弃临时快照和本轮发现，<strong>绝不碰产品路径</strong></td></tr>
+      <tr><td><strong>覆盖缺口</strong></td><td>结构有效的 <code>degraded</code>：至少一个审查者完成并返回可用结果，同时至少一个正式技能标记为必需的审查者出现在失败结果中</td><td>可以提交已验证字节，但这一轮不是干净轮次：记录缺失视角，<strong>永远不能用来满足最终门禁</strong>。结构有效的 <code>failed</code> 表示没有任何可用审查结果；丢弃快照和发现并返回未收敛。</td></tr>
       </tbody></table></div>
 
       <h2 id="pass-2">Pass 2：按缺陷家族修复</h2>
@@ -1063,7 +1063,7 @@ flowchart LR
       <div class="timeline">
       <article class="step"><div class="step-num">1</div><div class="step-body"><h3>冻结新产品快照</h3><p>冻结新的产品路径快照，并刷新或重验每个覆盖工件。</p></div></article>
       <article class="step"><div class="step-num">2</div><div class="step-body"><h3>检查受影响切片和邻居</h3><p>对受影响切片和图上相连的邻居进行聚焦证据检查。这些属于邻域证据，不是正式审查轮次。</p></div></article>
-      <article class="step"><div class="step-num">3</div><div class="step-body"><h3>运行正式全量门禁（先看预算）</h3><p>调用 <code>ce-doc-review mode:non-interactive &lt;disposable-snapshot-path&gt;</code>。<strong>工作单元预算耗尽时不能开始这一轮。</strong>正式子技能没有切片范围的调用契约，因此不能把局部审查说成正式轮次。</p></div></article>
+      <article class="step"><div class="step-num">3</div><div class="step-body"><h3>运行正式全量门禁（先看预算）</h3><p>调用 <code>ce-doc-review mode:non-interactive artifact:none &lt;disposable-snapshot-path&gt;</code>。<strong>工作单元预算耗尽时不能开始这一轮。</strong><code>artifact:none</code> 防止一次性快照生成持久审查历史。正式子技能没有切片范围的调用契约，因此不能把局部审查说成正式轮次。</p></div></article>
       <article class="step"><div class="step-num">4</div><div class="step-body"><h3>分类新发现并只重开必要范围</h3><p>把新发现分类为：旧缺陷家族漏掉的成员、修复引入的邻域缺陷、真正的新缺陷类型，或台账已经解决的证据。只有当先前用户决定的标准化章节/标题指纹和证据重叠仍匹配时，循环才能抑制该发现；证据有实质变化就算新问题。</p><p>只重开受影响切片及图上相连邻居，关闭邻域后再跑全量门禁。</p></div></article>
       </div>
       <p>必需审查者失败或超时是覆盖缺口，不是干净轮次。瞬时故障可以重试；否则报告缺失视角并保持未收敛。</p>

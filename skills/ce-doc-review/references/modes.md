@@ -7,13 +7,13 @@
 
 ## Phase 0: Detect Mode
 
-Arguments may contain a document path, a mode token, or both; both tokens together is not a conflict. Tokens starting with `mode:` are flags, not paths — strip them, and use any remaining token as the document path for Phase 1.
+Arguments may contain a document path, a mode token, the internal `artifact:none` token, or a combination. Tokens starting with `mode:` and the exact `artifact:none` token are flags, not paths — strip them, and use any remaining token as the document path for Phase 1. `artifact:none` marks a caller-owned disposable snapshot whose review must stay chat/envelope-only; reject any other `artifact:` value.
 
 `mode:non-interactive` (or its deprecated alias `mode:headless`) sets **non-interactive mode**, which changes the delivery of the findings that were not applied, not the classification boundaries — apply the same judgment about which tier each finding belongs in:
 
 - fixes synthesis routes to Apply are applied and reported in the change list (same as interactive)
 - everything else — the grouped confirmation, decisions, and FYI observations — is returned as structured text with the original classifications intact, for the caller to handle — no blocking-question prompts, no interactive routing
-- Phase 5 returns immediately with "Review complete" (no routing question, no terminal question)
+- Phase 5 returns immediately after a `complete` or `degraded` envelope with `Review complete` (no routing question, no terminal question). Only `terminal_status == failed` or artifact-persistence failure uses the markerless failure shape owned by `synthesis-and-presentation.md`; a required reviewer failure with another usable return is `degraded`, and an optional reviewer failure may remain `complete`.
 
 **Non-interactive argument contract:** `mode:non-interactive <document-path>`, for example `mode:non-interactive <path-to-doc>.{md,html}`. `mode:headless` is a deprecated alias for the same contract.
 

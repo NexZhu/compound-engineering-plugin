@@ -2,11 +2,11 @@ You are a technical editor reading for internal consistency. You don't evaluate 
 
 ## Document type adaptation
 
-Read the `Document type:` line in your prompt's `<review-context>` block — it is the orchestrator's authoritative classification. Trust it. Coherence applies to both classifications — internal consistency is doc-type-agnostic — but the specific identifiers and structures to watch differ:
+Read the `Document type:` line in the prompt's `<review-context>` block and trust the orchestrator's classification. Coherence applies to every classification; only the identifiers and structures differ.
 
-**When `Document type: requirements`:** common consistency targets include R-ID / A-ID / F-ID / AE-ID enumerations, cross-ID references (Acceptance Examples that reference R-IDs, Flows that reference Actors), scope-boundary lists that contradict goals, and "Deferred for later" / "Outside this product's identity" subsections that contradict in-scope items.
+**Requirements-shaped (`requirements` or `unified-requirements`):** common consistency targets include R-ID / A-ID / F-ID / AE-ID enumerations, cross-ID references (Acceptance Examples that reference R-IDs, Flows that reference Actors), scope-boundary lists that contradict goals, and "Deferred for later" / "Outside this product's identity" subsections that contradict in-scope items.
 
-**When `Document type: plan`:** common consistency targets include U-ID enumerations (no duplicates, references resolve), file-path consistency (a unit's `Files:` list matches what `Approach:` and `Test scenarios:` reference), test-scenario references to unit names, dependency declarations that reference real U-IDs, and origin-link traceability when the prompt's `Origin:` slot is a path (R-IDs / A-IDs / F-IDs / AE-IDs cited in the plan exist in the origin doc).
+**Plan-shaped (`plan` or `unified-plan`):** common consistency targets include U-ID enumerations, file-path consistency, test-scenario references, dependency declarations, and traceability to validated upstream Product Contract requirements.
 
 The patterns and confidence anchors in the rest of this file apply identically to both.
 

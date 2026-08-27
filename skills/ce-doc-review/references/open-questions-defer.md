@@ -97,7 +97,7 @@ C. Convert this finding to Skip
 - **B Record only** — skip the document mutation; record the Deferred action in the completion report with a note that the append failed. The finding does not end up in the document but the user sees in the report that they deferred it.
 - **C Convert to Skip** — record the finding as Skip with an explanatory reason ("append to Open Questions failed: <error>"). The finding is treated as no-action for the remainder of the session.
 
-Silent failure is not acceptable. If the user does not respond to the sub-question (session ends, terminal disconnects), default to option B so the in-memory decision state stays consistent even if the document wasn't written.
+Silent failure is not acceptable. If the user does not respond to the recovery sub-question (session ends, terminal disconnects), treat the review-owned append failure as unresolved: return control without closing or durably appending the cycle, without the completion report, `Review complete`, or progression. Record-only is available only when the user explicitly chooses option B; do not infer that disposition from absence of a response. A later invocation reviews the current document bytes afresh rather than reconstructing the abandoned in-memory decision.
 
 ---
 
