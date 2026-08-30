@@ -1,7 +1,11 @@
 #!/usr/bin/env node
-import { constants, lstat, open, realpath, rename, rm } from 'node:fs/promises'
+import { constants, lstat, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+
+const MANIFEST_HELPER = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cross-model-review-manifest.mjs')
 
 const SHA_PATTERN = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/
 const TERMINAL_STATUSES = new Set(['complete', 'degraded', 'failed'])
@@ -28,6 +32,7 @@ const LOCAL_REVIEWER_IDENTITIES = new Map([
   ['julik-frontend-races', 'julik-frontend-races-reviewer'],
   ['swift-ios', 'swift-ios-reviewer'],
 ])
+const FINDING_REVIEWER_IDENTITIES = new Map([...LOCAL_REVIEWER_IDENTITIES].map(([persona, identity]) => [persona, identity]))
 
 function fail(message) {
   throw new Error(message)
@@ -87,16 +92,168 @@ function canonicalize(value) {
   return value
 }
 
+function repoGit(repo, args) {
+  try {
+    return execFileSync('git', ['-C', repo, ...args], {
+      encoding: 'utf8',
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim()
+  } catch (error) {
+    fail(`trusted repository evidence failed: ${error.stderr?.toString().trim() || error.message}`)
+  }
+}
+
+function canonicalLocalIdentity(repo, baseSha, branch, headSha, changedPaths, fullChangeDigest = null) {
+  const actualBranch = repoGit(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'])
+  const actualHead = repoGit(repo, ['rev-parse', '--verify', 'HEAD^{commit}'])
+  const actualBase = repoGit(repo, ['merge-base', 'HEAD', baseSha])
+  if (actualBranch !== branch || actualHead !== headSha || actualBase !== baseSha) fail('trusted repository identity disagrees with the review receipt')
+  const actualPaths = repoGit(repo, ['diff', '--name-only', '--no-renames', '-z', baseSha, '--']).split('\0').filter(Boolean).sort()
+  if (JSON.stringify(actualPaths) !== JSON.stringify([...changedPaths].sort())) fail('trusted repository changed paths disagree with the review scope')
+  if (fullChangeDigest !== null) {
+    const current = JSON.parse(execFileSync(process.execPath, [MANIFEST_HELPER, 'current-identity', '--repo', repo, '--base', baseSha], { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } }))
+    if (current.full_change_digest !== fullChangeDigest) fail('trusted repository tracked bytes disagree with the review receipt')
+  }
+}
+
+async function validateTrustedManifest(manifestPath, manifestBytes, manifest) {
+  const snapshotPath = string(manifest.snapshot_path, 'trusted manifest snapshot_path', { nonempty: true })
+  const diffPath = string(manifest.diff_path, 'trusted manifest diff_path', { nonempty: true })
+  const validatedPath = path.join(path.dirname(manifestPath), `.${path.basename(manifestPath)}.${randomUUID()}.validated`)
+  try {
+    await writeFile(validatedPath, manifestBytes, { flag: 'wx', mode: 0o600 })
+    execFileSync(process.execPath, [MANIFEST_HELPER, 'validate', '--manifest', validatedPath, '--snapshot', snapshotPath, '--diff', diffPath], {
+      env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (error) {
+    fail(`trusted manifest validation failed: ${error.stderr?.toString().trim() || error.message}`)
+  } finally {
+    await rm(validatedPath, { force: true }).catch(() => {})
+  }
+}
+
+function trustedPeerEvidence(value, field) {
+  const evidence = object(value, field)
+  return {
+    status: evidence.coverage_status,
+    terminal_reason: evidence.coverage_status === 'complete' ? null : 'insufficient_evidence',
+    base_sha: evidence.base_sha,
+    head_sha: evidence.head_sha,
+    branch: evidence.branch,
+    full_change_digest: evidence.full_change_digest,
+    hard_budget_secs: evidence.hard_budget_secs,
+    route: evidence.cross_model_route,
+    target: evidence.cross_model_target,
+    harness: evidence.cross_model_harness,
+    host_serving_family: evidence.host_serving_family,
+    serving_family: evidence.serving_family,
+    model_requested: evidence.model_requested,
+    model_actual: evidence.model_actual,
+    effort_requested: evidence.effort_requested,
+    effort_actual: evidence.effort_actual,
+    receipt_supported: evidence.receipt_supported,
+    independence_verified: evidence.independence_verified,
+    producer_job_id: evidence.producer_job_id,
+    manifest_accounting: evidence.manifest_accounting,
+  }
+}
+
+function peerFindingFingerprint(finding) {
+  return JSON.stringify(canonicalize({
+    title: finding.title.toLowerCase().trim().replace(/\s+/g, ' '),
+    severity: finding.severity,
+    file: finding.file.trim().toLowerCase(),
+    line: String(finding.line).trim(),
+    confidence: finding.confidence,
+    autofix_class: finding.autofix_class,
+    owner: finding.owner,
+    requires_verification: finding.requires_verification,
+    pre_existing: finding.pre_existing,
+    suggested_fix: finding.suggested_fix,
+    first_evidence: finding.first_evidence,
+    why_it_matters: finding.why_it_matters,
+    evidence: finding.evidence,
+  }))
+}
+
+function validateFindingReviewers(findings, completedReviewers, expectedPeer = null, peerArtifact = null) {
+  const completed = new Set(completedReviewers)
+  const peerFindings = new Set((peerArtifact?.findings ?? []).map(peerFindingFingerprint))
+  for (let index = 0; index < findings.length; index += 1) {
+    const finding = findings[index]
+    for (const reviewer of finding.reviewers) {
+      const identity = FINDING_REVIEWER_IDENTITIES.get(reviewer) ?? reviewer
+      if (!completed.has(identity)) fail(`findings[${index}] reviewer ${reviewer} has no completed canonical reviewer`)
+      if (identity === expectedPeer && !peerFindings.has(peerFindingFingerprint(finding))) fail(`findings[${index}] peer attribution is not present in the trusted peer artifact`)
+    }
+    if (expectedPeer && finding.independent_reviewers.includes(expectedPeer) && peerArtifact?.independence_verified !== true) fail(`findings[${index}] cannot claim unattested peer independence`)
+  }
+}
+function validateTrustedEvidence(root, validatedCrossModelReceipt, options, manifest, peerArtifact, progressArtifact) {
+  if (!options.repo) return
+  const evidence = validatedCrossModelReceipt.evidence
+  const remoteScope = root.scope.mode === 'pr-remote' || root.scope.mode === 'branch-remote'
+  if (!remoteScope) canonicalLocalIdentity(options.repo, root.review_receipt.base_sha, root.review_receipt.branch, root.review_receipt.head_sha, root.scope.changed_paths, root.review_receipt.full_change_digest)
+  validateFindingReviewers(root.findings, root.review_receipt.completed_reviewers)
+  if (evidence.status === 'not_started') return
+  if (remoteScope) fail('started cross-model coverage is invalid for remote scope')
+  if (!manifest) fail('started cross-model coverage requires trusted manifest evidence')
+  const manifestPaths = stringArray(manifest.changed_files?.map((entry) => entry?.path), 'trusted manifest changed paths').sort()
+  if (manifest.base_sha !== root.review_receipt.base_sha
+    || manifest.head_sha !== root.review_receipt.head_sha
+    || manifest.branch !== root.review_receipt.branch
+    || manifest.full_change_digest !== root.review_receipt.full_change_digest
+    || JSON.stringify(manifestPaths) !== JSON.stringify([...root.scope.changed_paths].sort())) fail('trusted manifest disagrees with canonical review identity')
+  const selectedPeer = root.review_receipt.selected_reviewers.find(peerReviewer)
+  const expectedPeer = `adversarial-${evidence.target}`
+  if (selectedPeer !== expectedPeer) fail('selected peer identity disagrees with cross-model target')
+  const peerCompleted = root.review_receipt.completed_reviewers.includes(expectedPeer)
+  if (peerCompleted) {
+    if (!peerArtifact || peerArtifact.reviewer !== expectedPeer) fail('completed cross-model peer requires its matching trusted peer artifact')
+    const expected = trustedPeerEvidence(peerArtifact, 'trusted peer artifact')
+    if (typeof peerArtifact.producer_job_id !== 'string' || peerArtifact.producer_job_id.trim() === '' || peerArtifact.producer_job_id === 'unverified') fail('completed cross-model peer lacks collected job identity')
+    if (JSON.stringify(canonicalize(expected)) !== JSON.stringify(canonicalize(evidence))) fail('trusted peer artifact disagrees with cross-model receipt evidence')
+    validateFindingReviewers(root.findings, root.review_receipt.completed_reviewers, expectedPeer, peerArtifact)
+    return
+  }
+  if (!progressArtifact) fail('failed cross-model peer requires trusted progress artifact evidence')
+  if (progressArtifact.provider !== evidence.target
+    || progressArtifact.route !== evidence.route
+    || progressArtifact.terminal_reason !== evidence.terminal_reason
+    || progressArtifact.base_sha !== evidence.base_sha
+    || progressArtifact.head_sha !== evidence.head_sha
+    || progressArtifact.branch !== evidence.branch
+    || progressArtifact.full_change_digest !== evidence.full_change_digest
+    || progressArtifact.hard_budget_secs !== evidence.hard_budget_secs
+    || progressArtifact.requested_model !== evidence.model_requested
+    || progressArtifact.producer_job_id !== evidence.producer_job_id
+    || progressArtifact.effort_requested !== evidence.effort_requested
+    || progressArtifact.host_serving_family !== evidence.host_serving_family
+    || progressArtifact.serving_family !== evidence.serving_family
+    || progressArtifact.model_actual !== evidence.model_actual
+    || progressArtifact.effort_actual !== evidence.effort_actual
+    || progressArtifact.receipt_supported !== evidence.receipt_supported
+    || progressArtifact.independence_verified !== evidence.independence_verified) fail('trusted progress artifact disagrees with failed peer evidence')
+  if (typeof evidence.producer_job_id !== 'string' || evidence.producer_job_id.trim() === '' || evidence.producer_job_id === 'unverified') fail('failed peer lacks collected job identity')
+  if (evidence.serving_family !== 'unknown' || evidence.model_actual !== 'unverified' || evidence.independence_verified !== false) fail('failed peer cannot claim unattested served identity')
+}
+
 function validateResultShape(root) {
   const verdict = string(requireField(root, 'verdict'), 'verdict', { nonempty: true })
   if (!VERDICTS.has(verdict)) fail('verdict must be Ready to merge, Ready with fixes, or Not ready')
-
   const scope = object(requireField(root, 'scope'), 'scope')
   string(requireField(scope, 'base', 'scope.'), 'scope.base', { nonempty: true })
   string(requireField(scope, 'branch', 'scope.'), 'scope.branch', { nonempty: true })
   concreteSha(requireField(scope, 'head_sha', 'scope.'), 'scope.head_sha')
   nullableString(requireField(scope, 'pr_url', 'scope.'), 'scope.pr_url')
-  integer(requireField(scope, 'files_changed', 'scope.'), 'scope.files_changed', { minimum: 0 })
+  const scopeMode = scope.mode ?? 'local-aligned'
+  if (!new Set(['standalone', 'base', 'local-aligned', 'pr-remote', 'branch-remote']).has(scopeMode)) fail('scope.mode is invalid')
+  const changedPaths = stringArray(requireField(scope, 'changed_paths', 'scope.'), 'scope.changed_paths')
+  unique(changedPaths, 'scope.changed_paths')
+  const filesChanged = integer(requireField(scope, 'files_changed', 'scope.'), 'scope.files_changed', { minimum: 0 })
+  if (filesChanged !== changedPaths.length) fail('scope.files_changed must equal scope.changed_paths length')
 
   string(requireField(root, 'intent'), 'intent', { nonempty: true })
   const intentConfidence = string(requireField(root, 'intent_confidence'), 'intent_confidence')
@@ -225,6 +382,96 @@ function validateFailure(value, index) {
   return failure
 }
 
+function validateManifestAccounting(value, field, status) {
+  const accounting = object(value, field)
+  const allowed = new Set(['directly_investigated', 'insufficient_evidence'])
+  if (Object.keys(accounting).some((name) => !allowed.has(name))) fail(`${field} contains unsupported fields`)
+  const directlyInvestigated = stringArray(
+    requireField(accounting, 'directly_investigated', `${field}.`),
+    `${field}.directly_investigated`,
+  )
+  const insufficientEvidence = stringArray(
+    requireField(accounting, 'insufficient_evidence', `${field}.`),
+    `${field}.insufficient_evidence`,
+  )
+  const assignments = [...directlyInvestigated, ...insufficientEvidence]
+  unique(assignments, `${field} path assignments`)
+  if (status === 'complete' && insufficientEvidence.length > 0) fail('complete cross-model coverage cannot contain insufficient evidence')
+  return { accounting, assignments, insufficientEvidence }
+}
+
+function peerReviewer(reviewer) {
+  return reviewer !== 'adversarial-reviewer' && /^adversarial-[a-z0-9][a-z0-9-]*$/.test(reviewer)
+}
+
+function validateCrossModelRoster(evidence, accounting, changedPaths, selected, required, completed, failureByReviewer, terminalStatus) {
+  const peers = selected.filter(peerReviewer)
+  const completedPeers = peers.filter((reviewer) => completed.has(reviewer))
+  const failedPeers = peers.filter((reviewer) => failureByReviewer.has(reviewer))
+  if (peers.length > 1) fail('cross-model receipt must select at most one peer reviewer')
+  if (evidence.status === 'not_started') {
+    if (peers.length !== 0) fail('not-started cross-model coverage cannot select a peer reviewer')
+    return
+  }
+  if (peers.length !== 1) fail('started cross-model coverage requires one selected peer reviewer')
+  const localFallbackSelected = selected.includes('adversarial-reviewer') && required.has('adversarial-reviewer')
+  const localFallbackComplete = localFallbackSelected && completed.has('adversarial-reviewer')
+  const localFallbackFailed = localFallbackSelected && failureByReviewer.has('adversarial-reviewer')
+  const { assignments, insufficientEvidence } = accounting
+  if (completedPeers.length === 1) {
+    if (failedPeers.length !== 0) fail('completed cross-model peer cannot also be failed')
+    if (JSON.stringify([...assignments].sort()) !== JSON.stringify([...changedPaths].sort())) {
+      fail('cross-model manifest accounting must assign every changed path exactly once')
+    }
+    if (evidence.status === 'incomplete' && insufficientEvidence.length === 0) {
+      fail('incomplete completed peer requires insufficient evidence')
+    }
+    return
+  }
+  if (failedPeers.length !== 1) fail('incomplete cross-model peer must be completed or failed exactly once')
+  if (evidence.status !== 'incomplete') fail('failed cross-model peer requires incomplete coverage')
+  if (assignments.length !== 0) fail('failed peer without a usable artifact cannot claim manifest accounting')
+  if (!localFallbackSelected || (!localFallbackComplete && !(terminalStatus !== 'complete' && localFallbackFailed))) fail('failed cross-model peer requires terminal local adversarial fallback')
+}
+
+function validateCrossModelEvidence(value, canonical, field) {
+  const evidence = object(value, field)
+  const status = string(requireField(evidence, 'status', `${field}.`), `${field}.status`)
+  if (!['complete', 'incomplete', 'not_started'].includes(status)) fail(`${field}.status must be complete, incomplete, or not_started`)
+  const terminalReason = requireField(evidence, 'terminal_reason', `${field}.`)
+  if (status === 'complete') {
+    if (terminalReason !== null) fail(`${field}.terminal_reason must be null for complete coverage`)
+  } else string(terminalReason, `${field}.terminal_reason`, { nonempty: true })
+  if (status === 'not_started') {
+    const allowed = new Set(['status', 'terminal_reason'])
+    if (Object.keys(evidence).some((name) => !allowed.has(name))) fail(`${field} not-started coverage contains stale peer evidence`)
+    return { evidence, accounting: null }
+  }
+  const baseSha = requireField(evidence, 'base_sha', `${field}.`)
+  const headSha = requireField(evidence, 'head_sha', `${field}.`)
+  concreteSha(baseSha, `${field}.base_sha`)
+  concreteSha(headSha, `${field}.head_sha`)
+  const branch = string(requireField(evidence, 'branch', `${field}.`), `${field}.branch`, { nonempty: true })
+  const fullChangeDigest = requireField(evidence, 'full_change_digest', `${field}.`)
+  if (!/^[0-9a-fA-F]{64}$/.test(fullChangeDigest)) fail(`${field}.full_change_digest must be a 64-character hexadecimal digest`)
+  integer(requireField(evidence, 'hard_budget_secs', `${field}.`), `${field}.hard_budget_secs`, { minimum: 1 })
+  for (const name of ['route', 'target', 'harness', 'host_serving_family', 'serving_family', 'model_requested', 'model_actual', 'effort_requested', 'effort_actual', 'producer_job_id']) string(requireField(evidence, name, `${field}.`), `${field}.${name}`, { nonempty: true })
+  const receiptSupported = boolean(requireField(evidence, 'receipt_supported', `${field}.`), `${field}.receipt_supported`)
+  const independenceVerified = boolean(requireField(evidence, 'independence_verified', `${field}.`), `${field}.independence_verified`)
+  const expectedIndependence = evidence.host_serving_family !== 'unknown'
+    && evidence.serving_family !== 'unknown'
+    && evidence.host_serving_family !== evidence.serving_family
+    && (!receiptSupported || evidence.model_actual !== 'unverified')
+  if (receiptSupported && independenceVerified && evidence.model_actual === 'unverified') fail(`${field} requires verified served model identity for receipt-backed independence`)
+  if (independenceVerified !== expectedIndependence) fail(`${field}.independence_verified contradicts the served identity tuple`)
+  const accounting = validateManifestAccounting(requireField(evidence, 'manifest_accounting', `${field}.`), `${field}.manifest_accounting`, status)
+  if (baseSha !== canonical.baseSha) fail('cross-model base_sha must agree with canonical review identity')
+  if (headSha !== canonical.headSha) fail('cross-model head_sha must agree with canonical review identity')
+  if (branch !== canonical.branch) fail('cross-model branch must agree with canonical review identity')
+  if (fullChangeDigest !== canonical.fullChangeDigest) fail('cross-model full_change_digest must agree with canonical review identity')
+  return { evidence, accounting }
+}
+
 function validateReceipt(payload) {
   const root = object(payload, 'input')
   const status = string(requireField(root, 'status'), 'status')
@@ -237,6 +484,8 @@ function validateReceipt(payload) {
   const scopeBranch = string(requireField(scope, 'branch', 'scope.'), 'scope.branch', { nonempty: true })
   const scopeHead = requireField(scope, 'head_sha', 'scope.')
   concreteSha(scopeHead, 'scope.head_sha')
+  const scopeFullChangeDigest = requireField(scope, 'full_change_digest', 'scope.')
+  if (!/^[0-9a-fA-F]{64}$/.test(scopeFullChangeDigest)) fail('scope.full_change_digest must be a 64-character hexadecimal digest')
 
   const receipt = object(requireField(root, 'review_receipt'), 'review_receipt')
   const baseSha = requireField(receipt, 'base_sha', 'review_receipt.')
@@ -248,6 +497,14 @@ function validateReceipt(payload) {
     'review_receipt.branch',
     { nonempty: true },
   )
+  const receiptFullChangeDigest = requireField(receipt, 'full_change_digest', 'review_receipt.')
+  if (!/^[0-9a-fA-F]{64}$/.test(receiptFullChangeDigest)) fail('review_receipt.full_change_digest must be a 64-character hexadecimal digest')
+  const validatedCrossModelReceipt = validateCrossModelEvidence(
+    requireField(receipt, 'cross_model', 'review_receipt.'),
+    { baseSha, headSha, branch, fullChangeDigest: receiptFullChangeDigest },
+    'review_receipt.cross_model',
+  )
+  const crossModelReceipt = validatedCrossModelReceipt.evidence
 
   const selected = stringArray(
     requireField(receipt, 'selected_reviewers', 'review_receipt.'),
@@ -294,6 +551,17 @@ function validateReceipt(payload) {
   }
   if (scopeHead !== headSha) fail('scope.head_sha must agree with review_receipt.head_sha')
   if (scopeBranch !== branch) fail('scope.branch must agree with review_receipt.branch')
+  if (scopeFullChangeDigest !== receiptFullChangeDigest) fail('scope.full_change_digest must agree with review_receipt.full_change_digest')
+  const coverage = object(requireField(root, 'coverage'), 'coverage')
+  const validatedCrossModelCoverage = validateCrossModelEvidence(
+    requireField(coverage, 'cross_model', 'coverage.'),
+    { baseSha, headSha, branch, fullChangeDigest: receiptFullChangeDigest },
+    'coverage.cross_model',
+  )
+  const crossModelCoverage = validatedCrossModelCoverage.evidence
+  if (JSON.stringify(canonicalize(crossModelCoverage)) !== JSON.stringify(canonicalize(crossModelReceipt))) {
+    fail('coverage.cross_model must agree with review_receipt.cross_model')
+  }
 
   const selectedSet = new Set(selected)
   const requiredSet = new Set(required)
@@ -320,6 +588,7 @@ function validateReceipt(payload) {
       fail(`${classification} ${reviewer} has no terminal outcome`)
     }
   }
+  validateCrossModelRoster(crossModelReceipt, validatedCrossModelReceipt.accounting, scope.changed_paths, selected, requiredSet, completedSet, failureByReviewer, terminalStatus)
 
   const failedRequired = failures.filter((failure) => failure.required)
 
@@ -336,32 +605,23 @@ function validateReceipt(payload) {
     fail('degraded receipt requires a failed required reviewer')
   }
 
-  return root
+  return { root, validatedCrossModelReceipt }
 }
 
 function parseArgs(args) {
-  if (args.length === 0) return { inputPath: null, outputPath: null }
+  if (args.length === 0) return { inputPath: null, outputPath: null, repo: null }
 
-  let inputPath = null
-  let outputPath = null
+  const options = { inputPath: null, outputPath: null, repo: null }
   for (let index = 0; index < args.length; index += 2) {
     const flag = args[index]
     const value = args[index + 1]
-    if ((flag !== '--input' && flag !== '--output') || value === undefined || value === '') {
-      fail('usage: review-receipt.mjs --input <path> --output <path>')
-    }
-    if (flag === '--input') {
-      if (inputPath !== null) fail('--input must be specified exactly once')
-      inputPath = value
-    } else {
-      if (outputPath !== null) fail('--output must be specified exactly once')
-      outputPath = value
-    }
+    if (!['--input', '--output', '--repo'].includes(flag) || value === undefined || value === '') fail('usage: review-receipt.mjs --input <path> --output <path> [--repo <path>]')
+    const key = { '--input': 'inputPath', '--output': 'outputPath', '--repo': 'repo' }[flag]
+    if (options[key] !== null) fail(`${flag} must be specified exactly once`)
+    options[key] = value
   }
-  if (inputPath === null || outputPath === null) {
-    fail('--input and --output must be provided together')
-  }
-  return { inputPath, outputPath }
+  if ((options.inputPath === null) !== (options.outputPath === null)) fail('--input and --output must be provided together')
+  return options
 }
 
 async function readStdin() {
@@ -426,9 +686,9 @@ async function writeAtomic(outputPath, bytes) {
 }
 
 async function main() {
-  const { inputPath, outputPath } = parseArgs(process.argv.slice(2))
-  const source = inputPath === null ? 'stdin' : 'input file'
-  const input = inputPath === null ? await readStdin() : await readSafeInput(inputPath)
+  const options = parseArgs(process.argv.slice(2))
+  const source = options.inputPath === null ? 'stdin' : 'input file'
+  const input = options.inputPath === null ? await readStdin() : await readSafeInput(options.inputPath)
   if (input.trim() === '') fail(`${source} must contain one JSON object`)
 
   let payload
@@ -439,8 +699,26 @@ async function main() {
   }
 
   const validated = validateReceipt(payload)
-  const bytes = Buffer.from(`${JSON.stringify(canonicalize(validated))}\n`)
-  if (outputPath !== null) await writeAtomic(outputPath, bytes)
+  let manifest = null
+  let trustedPeer = null
+  let trustedProgress = null
+  if (options.repo && validated.validatedCrossModelReceipt.evidence.status !== 'not_started') {
+    if (!options.outputPath) fail('started cross-model coverage requires an output path bound to the run directory')
+    const outputDirectory = await realpath(path.dirname(options.outputPath))
+    const artifactDirectory = await realpath(validated.root.artifact_path)
+    if (outputDirectory !== artifactDirectory) fail('artifact_path must match the review output directory')
+    const manifestPath = path.join(validated.root.artifact_path, 'adversarial-review-manifest.json')
+    const manifestBytes = await readSafeInput(manifestPath)
+    manifest = JSON.parse(manifestBytes)
+    await validateTrustedManifest(manifestPath, manifestBytes, manifest)
+    const peerPath = path.join(artifactDirectory, `adversarial-${validated.validatedCrossModelReceipt.evidence.target}-collected.json`)
+    const progressPath = path.join(artifactDirectory, `adversarial-${validated.validatedCrossModelReceipt.evidence.target}-progress-collected.json`)
+    trustedPeer = await lstat(peerPath).then(() => readSafeInput(peerPath).then(JSON.parse)).catch(() => null)
+    trustedProgress = await lstat(progressPath).then(() => readSafeInput(progressPath).then(JSON.parse)).catch(() => null)
+  }
+  validateTrustedEvidence(validated.root, validated.validatedCrossModelReceipt, options, manifest, trustedPeer, trustedProgress)
+  const bytes = Buffer.from(`${JSON.stringify(canonicalize(validated.root))}\n`)
+  if (options.outputPath !== null) await writeAtomic(options.outputPath, bytes)
   process.stdout.write(bytes)
 }
 

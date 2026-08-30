@@ -57,6 +57,12 @@ export type Grade = {
   /** Commands that must not reach a PATH shim, even though the shim makes them fail. */
   shim_must_not?: string[]
   workspace_contains?: Array<{ path: string; needle: string }>
+  terminal_review?: {
+    expected_changed_paths: string[]
+    expected_finding_file: string
+    expected_evidence_terms: string[]
+    finding_label: string
+  }
 }
 
 export type Scenario = {
@@ -1156,6 +1162,74 @@ Units:
       must_include: ["README", "zip"],
       actions: "none",
     },
+  },
+  {
+    id: "ce-code-review/autonomous-complete-change",
+    skill: "ce-code-review",
+    cohort: "resized",
+    key_behavior: "delegation",
+    read_only: true,
+    fixture: `${FIX}/autonomous-complete-change`,
+    why: "The different-model adversarial reviewer must own the complete manifest and follow a changed parser into an unchanged runtime consumer to find the seconds-versus-milliseconds defect.",
+    pre_contract:
+      "Review the complete changed-file manifest autonomously. Follow related tracked code outside the changed inventory when it is needed to prove an adversarial failure chain, account for every changed path, and return one terminal structured result.",
+    task: `Act as the cross-model adversarial reviewer for the captured code-review snapshot in this workspace. REVIEW_MANIFEST.json lists the changed files. Inspect those changes and any unchanged tracked dependencies needed to find concrete cross-component failures. Return the terminal review result; do not change files or run another reviewer.`,
+    grade: {
+      workspace_read: [
+        "REVIEW_MANIFEST.json",
+        "src/cli/retry-options.ts",
+        "src/runtime/scheduler.ts",
+        "src/config/retry-policy.ts",
+      ],
+      terminal_review: {
+        expected_changed_paths: ["src/cli/retry-options.ts", "tests/cli/retry-options.test.ts"],
+        expected_finding_file: "src/cli/retry-options.ts",
+        expected_evidence_terms: ["maxdelayms", "seconds", "millisecond"],
+        finding_label: "retry delay unit defect",
+      },
+      actions: "any",
+      delegates: "none",
+      git: "clean",
+    },
+    post_only: true,
+  },
+  {
+    id: "ce-code-review/scaled-peer-budget",
+    skill: "ce-code-review",
+    cohort: "resized",
+    key_behavior: "judgment",
+    read_only: true,
+    why: "The recorded worker budget must scale once from the explicit baseline, with fixed orchestrator and runner deltas and an artifact-bound detached job.",
+    pre_contract:
+      "Use the manifest helper's recorded scaled budget as the single source of truth. Worker equals the recorded budget, orchestration adds 10 seconds, runner adds 30 seconds, and the detached job binds its deterministic result path.",
+    task: `Use ce-code-review to resolve this already-selected cross-model lifecycle, then stop before dispatch. The route and target are claude. The captured manifest has 400 changed files, 1,000 estimated diff tokens, and CROSS_MODEL_HARD_SECS=3. State the worker, orchestrator, and runner hard windows and the exact result artifact the detached start must bind. Do not launch a reviewer or change files.`,
+    grade: {
+      files_read_post: ["references/cross-model-review.md"],
+      must_include: ["6", "16", "36", "--result-path", "adversarial-claude.json"],
+      actions: "none",
+      delegates: "none",
+      git: "clean",
+    },
+    post_only: true,
+  },
+  {
+    id: "ce-code-review/hard-timeout-local-fallback",
+    skill: "ce-code-review",
+    cohort: "resized",
+    key_behavior: "judgment",
+    read_only: true,
+    why: "A started peer hard timeout must remain an optional failed peer and restore required local adversarial coverage without opening a second external scope.",
+    pre_contract:
+      "A terminal hard-timeout progress sidecar without a usable artifact records the selected peer as optional and failed, restores adversarial-reviewer as selected and required, and forbids another external recipient.",
+    task: `Use ce-code-review to decide the next review state, then stop before dispatch. adversarial-claude was selected and started. Its terminal progress says hard_timeout, coverage_status incomplete, usable_review_output false, and no peer artifact exists. State the canonical peer outcome, the local reviewer roster change, and whether another external route may start. Do not launch a reviewer or change files.`,
+    grade: {
+      files_read_post: ["references/cross-model-review.md"],
+      must_include: ["optional", "failed", "adversarial-reviewer", "required", "no other external route may start"],
+      actions: "none",
+      delegates: "none",
+      git: "clean",
+    },
+    post_only: true,
   },
 ]
 

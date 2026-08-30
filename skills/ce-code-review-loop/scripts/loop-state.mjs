@@ -2,7 +2,7 @@
 
 import { execFileSync } from "node:child_process"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 
 function regularPath(repo, absolute, { allowMissingLeaf = false } = {}) {
@@ -128,6 +128,51 @@ function preflight(repo, base) {
     head_sha: headSha,
     clean: result.clean,
   }
+}
+
+function trackedChangedPaths(repo, baseSha) {
+  try {
+    return nulPaths(gitBytes(repo, ["diff", "--name-only", "--no-renames", "-z", baseSha, "--"]))
+  } catch {
+    return null
+  }
+}
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical)
+  if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])]))
+  return value
+}
+
+function trackedFileRecords(repo) {
+  try {
+    const tracked = nulPaths(gitBytes(repo, ["ls-files", "-z"]))
+    const records = tracked.map((file) => {
+      const indexEntry = parseGitEntry(gitBytes(repo, ["ls-files", "--stage", "-z", "--", file]), file, "index")
+      if (!indexEntry) return null
+      if (indexEntry.mode === "160000") return { path: file, mode: "160000", kind: "gitlink", sha256: digest(Buffer.from(indexEntry.oid)), object_id: indexEntry.oid }
+      const absolute = resolve(repo, file)
+      const stat = lstatSync(absolute)
+      if (stat.isSymbolicLink()) {
+        const target = readlinkSync(absolute)
+        return { path: file, mode: "120000", kind: "symlink", sha256: digest(Buffer.from(target)), link_target: target }
+      }
+      const bytes = readFileSync(absolute)
+      return { path: file, mode: (stat.mode & 0o111) !== 0 ? "100755" : "100644", kind: "file", sha256: digest(bytes) }
+    })
+    return records.every(Boolean) ? records.sort((a, b) => a.path.localeCompare(b.path)) : null
+  } catch {
+    return null
+  }
+}
+
+function canonicalTrackedDigest(repo, baseSha, headSha, branch) {
+  const trackedFiles = trackedFileRecords(repo)
+  const changedPaths = trackedChangedPaths(repo, baseSha)
+  if (!trackedFiles || !changedPaths) return null
+  const byPath = new Map(trackedFiles.map((entry) => [entry.path, entry]))
+  const changedFiles = changedPaths.map((file) => byPath.get(file) ?? { path: file, mode: "000000", kind: "deleted", sha256: digest(Buffer.alloc(0)) })
+  return digest(Buffer.from(JSON.stringify(canonical({ base_sha: baseSha, head_sha: headSha, branch, tracked_files: trackedFiles, changed_files: changedFiles }))))
 }
 
 function readJson(file) {
@@ -1069,15 +1114,53 @@ function validRequirementsCompleteness(value) {
   return value === null || (typeof value === "object" && value !== null)
 }
 
+function validManifestAccounting(value, status) {
+  if (!record(value)
+    || Object.keys(value).some((name) => name !== "directly_investigated" && name !== "insufficient_evidence")
+    || !uniqueStrings(value.directly_investigated)
+    || !uniqueStrings(value.insufficient_evidence)) return null
+  const assigned = [...value.directly_investigated, ...value.insufficient_evidence]
+  if (new Set(assigned).size !== assigned.length
+    || (status === "complete" && value.insufficient_evidence.length > 0)) return null
+  return { assigned, insufficient: value.insufficient_evidence }
+}
+
+function validCrossModelEvidence(value, canonical) {
+  if (!record(value) || !["complete", "incomplete", "not_started"].includes(value.status)) return false
+  if (value.status === "not_started") return nonemptyString(value.terminal_reason) && Object.keys(value).every((key) => key === "status" || key === "terminal_reason")
+  if (value.status === "complete" ? value.terminal_reason !== null : !nonemptyString(value.terminal_reason)) return false
+  const receiptSupported = typeof value.receipt_supported === "boolean" && value.receipt_supported
+  const expectedIndependence = value.host_serving_family !== "unknown"
+    && value.serving_family !== "unknown"
+    && value.host_serving_family !== value.serving_family
+    && (!receiptSupported || value.model_actual !== "unverified")
+  return REVIEW_SHA_PATTERN.test(value.base_sha)
+    && REVIEW_SHA_PATTERN.test(value.head_sha)
+    && nonemptyString(value.branch)
+    && /^[0-9a-fA-F]{64}$/.test(value.full_change_digest)
+    && Number.isInteger(value.hard_budget_secs) && value.hard_budget_secs > 0
+    && ["route", "target", "harness", "host_serving_family", "serving_family", "model_requested", "model_actual", "effort_requested", "effort_actual"].every((field) => nonemptyString(value[field]))
+    && typeof value.receipt_supported === "boolean"
+    && typeof value.independence_verified === "boolean"
+    && value.independence_verified === expectedIndependence
+    && validManifestAccounting(value.manifest_accounting, value.status) !== null
+    && value.base_sha === canonical.base_sha
+    && value.head_sha === canonical.head_sha
+    && value.branch === canonical.branch
+    && value.full_change_digest === canonical.full_change_digest
+}
+
 function validCanonicalEnvelope(review) {
   if (!record(review.scope)) return false
   if (
     !nonemptyString(review.scope.base)
     || !nonemptyString(review.scope.branch)
     || !REVIEW_SHA_PATTERN.test(review.scope.head_sha)
+    || !/^[0-9a-fA-F]{64}$/.test(review.scope.full_change_digest)
     || !(review.scope.pr_url === null || nonemptyString(review.scope.pr_url))
+    || !uniqueStrings(review.scope.changed_paths)
     || !Number.isInteger(review.scope.files_changed)
-    || review.scope.files_changed < 0
+    || review.scope.files_changed !== review.scope.changed_paths.length
     || !nonemptyString(review.intent)
     || !INTENT_CONFIDENCES.has(review.intent_confidence)
     || !uniqueStrings(review.reviewers)
@@ -1108,6 +1191,20 @@ function validReviewShape(review) {
     && nonemptyString(receipt.branch)
     && nonemptyString(receipt.base_sha)
     && nonemptyString(receipt.head_sha)
+    && /^[0-9a-fA-F]{64}$/.test(receipt.full_change_digest)
+    && validCrossModelEvidence(receipt.cross_model, {
+      base_sha: receipt.base_sha,
+      head_sha: receipt.head_sha,
+      branch: receipt.branch,
+      full_change_digest: receipt.full_change_digest,
+    })
+    && validCrossModelEvidence(review.coverage.cross_model, {
+      base_sha: receipt.base_sha,
+      head_sha: receipt.head_sha,
+      branch: receipt.branch,
+      full_change_digest: receipt.full_change_digest,
+    })
+    && jsonEqual(receipt.cross_model, review.coverage.cross_model)
     && uniqueStrings(receipt.selected_reviewers)
     && uniqueStrings(receipt.required_reviewers)
     && uniqueStrings(receipt.completed_reviewers)
@@ -1199,6 +1296,37 @@ function validateFindingProjection(findings, actionableFindings) {
   })
 }
 
+function isPeerReviewer(reviewer) {
+  return reviewer !== "adversarial-reviewer" && /^adversarial-[a-z0-9][a-z0-9-]*$/.test(reviewer)
+}
+
+function validCrossModelRoster(receipt, changedPaths, terminalStatus) {
+  const selected = new Set(receipt.selected_reviewers)
+  const required = new Set(receipt.required_reviewers)
+  const completed = new Set(receipt.completed_reviewers)
+  const failed = new Set(receipt.failed_reviewers.map((entry) => entry.reviewer))
+  const peers = receipt.selected_reviewers.filter(isPeerReviewer)
+  const evidence = receipt.cross_model
+  if (peers.length > 1) return false
+  if (evidence.status === "not_started") return peers.length === 0
+  if (peers.length !== 1) return false
+  const peer = peers[0]
+  const localFallbackSelected = selected.has("adversarial-reviewer") && required.has("adversarial-reviewer")
+  const localFallbackComplete = localFallbackSelected && completed.has("adversarial-reviewer")
+  const localFallbackFailed = localFallbackSelected && failed.has("adversarial-reviewer")
+  const accounting = validManifestAccounting(evidence.manifest_accounting, evidence.status)
+  if (!accounting) return false
+  if (completed.has(peer)) {
+    if (failed.has(peer)) return false
+    if (JSON.stringify([...accounting.assigned].sort()) !== JSON.stringify([...changedPaths].sort())) return false
+    return evidence.status !== "incomplete" || accounting.insufficient.length > 0
+  }
+  return failed.has(peer)
+    && evidence.status === "incomplete"
+    && accounting.assigned.length === 0
+    && (localFallbackComplete || (terminalStatus !== "complete" && localFallbackFailed))
+}
+
 function malformed(reason, observed = {}) {
   return { status: "malformed", reason, ...observed }
 }
@@ -1245,6 +1373,15 @@ function validateReview(repo, expectedFile, reviewFile, { final = false } = {}) 
     || receipt.failed_reviewers.some((entry) => entry.required !== required.has(entry.reviewer))
     || receipt.selected_reviewers.some((reviewer) => completed.has(reviewer) === failed.has(reviewer))
   ) return malformed("reviewer_roster", observed)
+  const actualChangedPaths = trackedChangedPaths(repo, expected.base_sha)
+  const actualDigest = canonicalTrackedDigest(repo, expected.base_sha, expected.head_sha, expected.branch)
+  if (actualChangedPaths === null || pathSetDifference(actualChangedPaths, review.scope.changed_paths).length > 0) {
+    return malformed("scope_changed_paths", observed)
+  }
+  if (actualDigest === null || receipt.full_change_digest !== actualDigest || review.scope.full_change_digest !== actualDigest) {
+    return malformed("receipt_digest", observed)
+  }
+  if (!validCrossModelRoster(receipt, review.scope.changed_paths, receipt.terminal_status)) return malformed("cross_model_roster", observed)
   if (
     receipt.branch !== expected.branch
     || receipt.base_sha !== expected.base_sha

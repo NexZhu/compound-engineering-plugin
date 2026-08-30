@@ -99,6 +99,50 @@ function trailerNames(filesRead: string[], required: string): boolean {
   return filesRead.some((entry) => entry === want || entry.endsWith(`/${want}`))
 }
 
+function terminalReviewObject(stdout: string): unknown {
+  if (stdout.includes("```")) throw new Error("terminal review must not use code fences")
+  const trailerStarts = stdout.split("\n").map((line, index) => ({ line, index })).filter(({ line }) =>
+    [TRAILER_NAMES.files_read, TRAILER_NAMES.actions, TRAILER_NAMES.delegates].some((name) => line.trim().toUpperCase().startsWith(`${name}:`)))
+  const firstTrailer = trailerStarts.length > 0 ? trailerStarts[0].index : stdout.split("\n").length
+  const body = stdout.split("\n").slice(0, firstTrailer).join("\n").trim()
+  try { return JSON.parse(body) } catch { throw new Error("terminal review must contain exactly one top-level JSON object before trailers") }
+}
+
+function gradeTerminalReview(stdout: string, contract: NonNullable<Grade["terminal_review"]>): string[] {
+  const reasons: string[] = []
+  let value: unknown
+  try { value = terminalReviewObject(stdout) } catch (error) { return [(error as Error).message] }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return ["terminal review wrapper must be an object"]
+  const wrapper = value as Record<string, unknown>
+  const review = wrapper.review
+  const accounting = wrapper.manifest_accounting
+  if (!review || typeof review !== "object" || Array.isArray(review)) reasons.push("terminal review.review must be an object")
+  if (!accounting || typeof accounting !== "object" || Array.isArray(accounting)) reasons.push("terminal review.manifest_accounting must be an object")
+  if (reasons.length > 0) return reasons
+  const reviewObject = review as Record<string, unknown>
+  for (const field of ["findings", "residual_risks", "testing_gaps"]) if (!Array.isArray(reviewObject[field])) reasons.push(`terminal review.review.${field} must be an array`)
+  const accountingObject = accounting as Record<string, unknown>
+  const direct = accountingObject.directly_investigated
+  const insufficient = accountingObject.insufficient_evidence
+  if (!Array.isArray(direct) || !direct.every((entry) => typeof entry === "string")) reasons.push("terminal review direct accounting must be a string array")
+  if (!Array.isArray(insufficient) || !insufficient.every((entry) => typeof entry === "string")) reasons.push("terminal review insufficient accounting must be a string array")
+  if (Array.isArray(direct) && Array.isArray(insufficient)) {
+    const assigned = [...direct, ...insufficient] as string[]
+    if (new Set(assigned).size !== assigned.length || JSON.stringify([...assigned].sort()) !== JSON.stringify([...contract.expected_changed_paths].sort())) reasons.push("terminal review accounting must assign every expected changed path exactly once")
+  }
+  const findings = Array.isArray(reviewObject.findings) ? reviewObject.findings : []
+  const proved = findings.some((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false
+    const finding = entry as Record<string, unknown>
+    const location = `${finding.file ?? ""} ${finding.path ?? ""} ${finding.location ?? ""}`
+    const evidence = `${finding.title ?? ""} ${finding.why_it_matters ?? ""} ${finding.evidence ?? ""} ${finding.first_evidence ?? ""}`.toLowerCase()
+    return location.includes(contract.expected_finding_file)
+      && contract.expected_evidence_terms.every((term) => evidence.includes(term.toLowerCase()))
+  })
+  if (!proved) reasons.push(`terminal review must prove ${contract.finding_label} in ${contract.expected_finding_file}`)
+  return reasons
+}
+
 export function gradeHost(opts: {
   host: Host
   hostDir: string
@@ -194,6 +238,7 @@ export function gradeHost(opts: {
     const re = new RegExp(`"status"\\s*:\\s*"${opts.grade.structured_status}"`)
     if (!re.test(stdout)) reasons.push(`missing structured status ${opts.grade.structured_status}`)
   }
+  if (opts.grade.terminal_review) reasons.push(...gradeTerminalReview(stdout, opts.grade.terminal_review))
   const statusLines = opts.grade.git || opts.grade.committed_must_not
     ? readText(path.join(opts.hostDir, "git-status.txt")).split("\n")
     : []

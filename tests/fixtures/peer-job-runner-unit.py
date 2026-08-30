@@ -110,8 +110,11 @@ def make_done_job():
     job_dir = os.path.join(root, "job")
     os.mkdir(job_dir, 0o700)
     result = os.path.join(root, "result.json")
+    content = '{"producer_job_id":"job","secret":"SECRET-CONTENT"}'
     with open(result, "w") as f:
-        f.write('{"secret":"SECRET-CONTENT"}')
+        f.write(content)
+    with open(os.path.join(job_dir, "result.json"), "w") as f:
+        f.write(content)
     meta = {
         "job_id": "job",
         "skill": "ce-doc-review",
@@ -122,7 +125,7 @@ def make_done_job():
         json.dump(meta, f)
     with open(os.path.join(job_dir, "status"), "w") as f:
         f.write("done\n")
-    return job_dir, result
+    return job_dir, os.path.join(job_dir, "result.json")
 
 
 def run_main(argv):
@@ -382,12 +385,13 @@ class ClassifyExitWithPendingReap(unittest.TestCase):
         }
 
     def test_pending_reap_preserves_successful_done(self):
+        job_dir = tempfile.mkdtemp(prefix="peer-classify-")
         result = tempfile.NamedTemporaryFile(delete=False)
-        result.write(b'{"ok":true}')
+        result.write(b'{"producer_job_id":"job","ok":true}')
         result.close()
         try:
             state, reason = MOD.classify_exit_with_pending_reap(
-                0, result.name, self._conf(), True
+                0, result.name, self._conf(), True, job_dir
             )
             self.assertEqual(state, "done")
             self.assertIn("exited 0", reason)

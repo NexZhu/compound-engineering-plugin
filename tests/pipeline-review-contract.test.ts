@@ -2302,6 +2302,36 @@ const RECEIPT_HELPER = path.join(
 )
 const SHA40_A = "a".repeat(40)
 const SHA40_B = "b".repeat(40)
+const DIGEST64 = "c".repeat(64)
+
+function receiptCrossModel(status = "not_started"): Record<string, unknown> {
+  if (status === "not_started") return { status, terminal_reason: "not selected" }
+  return {
+    status,
+    terminal_reason: status === "complete" ? null : "hard_timeout",
+    base_sha: SHA40_A,
+    head_sha: SHA40_B,
+    branch: "feature/receipt",
+    full_change_digest: DIGEST64,
+    hard_budget_secs: 1200,
+    route: "claude",
+    target: "claude",
+    harness: "claude",
+    host_serving_family: "codex",
+    serving_family: "claude",
+    model_requested: "claude-opus-5",
+    model_actual: "claude-opus-5-20260801",
+    effort_requested: "high",
+    effort_actual: "unverified",
+    receipt_supported: true,
+    producer_job_id: "job-123",
+    independence_verified: true,
+    manifest_accounting: {
+      directly_investigated: ["src/review.ts"],
+      insufficient_evidence: [],
+    },
+  }
+}
 
 function receiptFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const receiptDefaults = {
@@ -2313,12 +2343,14 @@ function receiptFixture(overrides: Record<string, unknown> = {}): Record<string,
     completed_reviewers: ["correctness-reviewer"],
     failed_reviewers: [],
     terminal_status: "complete",
+    full_change_digest: DIGEST64,
+    cross_model: receiptCrossModel(),
   }
   const receipt = {
     ...receiptDefaults,
     ...((overrides.review_receipt as Record<string, unknown> | undefined) ?? {}),
   }
-  const { review_receipt: _receiptOverride, reviewers, ...topLevelOverrides } = overrides
+  const { review_receipt: _receiptOverride, reviewers, scope: scopeOverride, ...topLevelOverrides } = overrides
   const selected = receipt.selected_reviewers as string[]
 
   return {
@@ -2330,6 +2362,9 @@ function receiptFixture(overrides: Record<string, unknown> = {}): Record<string,
       head_sha: SHA40_B,
       pr_url: "https://github.com/example/repo/pull/123",
       files_changed: 2,
+      changed_paths: ["src/review.ts", "tests/review.test.ts"],
+      full_change_digest: DIGEST64,
+      ...((scopeOverride as Record<string, unknown> | undefined) ?? {}),
     },
     intent: "Harden review receipt evidence.",
     intent_confidence: "explicit",
@@ -2344,7 +2379,7 @@ function receiptFixture(overrides: Record<string, unknown> = {}): Record<string,
     deployment_notes: [],
     residual_risks: [],
     testing_gaps: [],
-    coverage: {},
+    coverage: { cross_model: receiptCrossModel() },
     artifact_path: "/tmp/review-run",
     run_id: "receipt-fixture",
     ...topLevelOverrides,
@@ -2499,18 +2534,23 @@ describe("ce-code-review receipt helper", () => {
   })
 
   test("keeps complete status when only an optional peer failed", () => {
+    const incomplete = receiptCrossModel("incomplete")
+    incomplete.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
     const payload = receiptFixture({
+      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      coverage: { cross_model: incomplete },
       review_receipt: {
         base_sha: SHA40_A,
         head_sha: SHA40_B,
         branch: "feature/receipt",
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai"],
-        required_reviewers: ["correctness-reviewer"],
-        completed_reviewers: ["correctness-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
+        completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         failed_reviewers: [
           { reviewer: "adversarial-openai", reason: "peer timed out", required: false },
         ],
         terminal_status: "complete",
+        cross_model: incomplete,
       },
     })
     const result = runReceiptHelper(payload)
@@ -2560,6 +2600,8 @@ describe("ce-code-review receipt helper", () => {
     const headMismatch = runReceiptHelper(receiptFixture({ scope: {
       base: "pr:123", branch: "feature/receipt", head_sha: SHA40_A,
       pr_url: "https://github.com/example/repo/pull/123", files_changed: 2,
+      changed_paths: ["src/review.ts", "tests/review.test.ts"],
+      full_change_digest: DIGEST64,
     } }))
     expect(headMismatch.status).not.toBe(0)
     expect(headMismatch.stderr).toContain("scope.head_sha must agree")
@@ -2567,6 +2609,8 @@ describe("ce-code-review receipt helper", () => {
     const branchMismatch = runReceiptHelper(receiptFixture({ scope: {
       base: "pr:123", branch: "feature/other", head_sha: SHA40_B,
       pr_url: "https://github.com/example/repo/pull/123", files_changed: 2,
+      changed_paths: ["src/review.ts", "tests/review.test.ts"],
+      full_change_digest: DIGEST64,
     } }))
     expect(branchMismatch.status).not.toBe(0)
     expect(branchMismatch.stderr).toContain("scope.branch must agree")
@@ -2688,19 +2732,24 @@ describe("ce-code-review receipt helper", () => {
   })
 
   test("rejects degraded status without a required coverage gap", () => {
+    const incomplete = receiptCrossModel("incomplete")
+    incomplete.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
     const result = runReceiptHelper(receiptFixture({
       status: "degraded",
+      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      coverage: { cross_model: incomplete },
       review_receipt: {
         base_sha: SHA40_A,
         head_sha: SHA40_B,
         branch: "feature/receipt",
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai"],
-        required_reviewers: ["correctness-reviewer"],
-        completed_reviewers: ["correctness-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
+        completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         failed_reviewers: [
           { reviewer: "adversarial-openai", reason: "peer unavailable", required: false },
         ],
         terminal_status: "degraded",
+        cross_model: incomplete,
       },
     }))
 
@@ -2753,21 +2802,27 @@ describe("ce-code-review receipt helper", () => {
   })
 
   test("accepts a full failed payload when every dispatched reviewer failed", () => {
+    const incomplete = receiptCrossModel("incomplete")
+    incomplete.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
     const payload = receiptFixture({
       status: "failed",
       verdict: "Not ready",
+      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      coverage: { cross_model: incomplete },
       review_receipt: {
         base_sha: SHA40_A,
         head_sha: SHA40_B,
         branch: "feature/receipt",
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai"],
-        required_reviewers: ["correctness-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         completed_reviewers: [],
         failed_reviewers: [
           { reviewer: "correctness-reviewer", reason: "timed out", required: true },
           { reviewer: "adversarial-openai", reason: "peer unavailable", required: false },
+          { reviewer: "adversarial-reviewer", reason: "malformed", required: true },
         ],
         terminal_status: "failed",
+        cross_model: incomplete,
       },
     })
     const result = runReceiptHelper(payload)
@@ -2835,6 +2890,8 @@ describe("ce-code-review receipt helper", () => {
         head_sha: sha64,
         pr_url: "https://github.com/example/repo/pull/321",
         files_changed: 4,
+        changed_paths: ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"],
+        full_change_digest: DIGEST64,
       },
       review_receipt: {
         base_sha: "d".repeat(64),
@@ -2845,6 +2902,8 @@ describe("ce-code-review receipt helper", () => {
         completed_reviewers: ["correctness-reviewer"],
         failed_reviewers: [],
         terminal_status: "complete",
+        full_change_digest: DIGEST64,
+        cross_model: receiptCrossModel(),
       },
     })
     const result = runReceiptHelper(payload)
@@ -2865,7 +2924,7 @@ describe("ce-code-review receipt helper", () => {
       delete payload[field]
       expect(runReceiptHelper(payload).status, field).not.toBe(0)
     }
-    for (const field of ["base", "branch", "head_sha", "pr_url", "files_changed"]) {
+    for (const field of ["base", "branch", "head_sha", "pr_url", "files_changed", "changed_paths"]) {
       const payload = receiptFixture()
       delete (payload.scope as Record<string, unknown>)[field]
       expect(runReceiptHelper(payload).status, `scope.${field}`).not.toBe(0)
@@ -2994,6 +3053,7 @@ describe("ce-code-review pr-remote merge-base evidence", () => {
           head_sha: headRefOid,
           pr_url: "https://github.com/example/repo/pull/17",
           files_changed: 1,
+          changed_paths: ["src/review.ts"],
         },
         review_receipt: {
           base_sha: reviewedMergeBase,
@@ -3012,35 +3072,35 @@ describe("ce-code-review pr-remote merge-base evidence", () => {
       await rm(root, { recursive: true, force: true })
     }
   })
-  test("cross-model initial and retry dispatch preserve compatible overrides", async () => {
+  test("cross-model initial dispatch preserves compatible overrides and manifest identity", async () => {
     const contract = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
-    expect((contract.match(/CROSS_MODEL_MODEL_OVERRIDE_TARGET=/g) ?? []).length).toBeGreaterThanOrEqual(5)
-    expect((contract.match(/CROSS_MODEL_MODEL_OVERRIDE=/g) ?? []).length).toBeGreaterThanOrEqual(5)
-    const initialFence = contract.split('start --skill ce-code-review --run-id "<run-id>" --label adversarial')[0].split("```bash").at(-1) ?? ""
-    const retryFence = contract.split('start --skill ce-code-review --run-id "<run-id>" --label adversarial-retry')[0].split("```bash").at(-1) ?? ""
-    for (const fence of [initialFence, retryFence]) {
-      expect(fence).toContain("CROSS_MODEL_MODEL_OVERRIDE_TARGET")
-      expect(fence).toContain("CROSS_MODEL_MODEL_OVERRIDE")
-    }
+    expect((contract.match(/CROSS_MODEL_MODEL_OVERRIDE_TARGET=/g) ?? []).length).toBeGreaterThanOrEqual(2)
+    expect((contract.match(/CROSS_MODEL_MODEL_OVERRIDE=/g) ?? []).length).toBeGreaterThanOrEqual(2)
+    const initialFence = [...contract.split("**No-job same-route recovery:**")[0].matchAll(/```bash\n([\s\S]*?)```/g)].at(-1)?.[1] ?? ""
+    expect(initialFence).toContain("CROSS_MODEL_MODEL_OVERRIDE_TARGET")
+    expect(initialFence).toContain("CROSS_MODEL_MODEL_OVERRIDE")
+    expect(initialFence).toContain("CROSS_MODEL_MANIFEST_FILE")
+    expect(initialFence).toContain("CE_PEER_HARD_SECS=")
   })
   test("cross-model no-job recovery is one bounded identical start", async () => {
     const contract = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
     expect(contract).toContain("No-job same-route recovery")
     expect(contract).toMatch(/rerun that exact `start` fence at most once/i)
-    expect(contract).toMatch(/same run ID, target, fixed route, model override pair, scope file, base ref, and hard-cap environment/i)
+    expect(contract).toMatch(/same run ID, target, fixed route, model override pair, manifest file, base ref, and hard-budget environment/i)
     expect(contract).toMatch(/second start.*no job ID.*local adversarial fallback/i)
   })
 
-  test("cross-model coverage reports sampled scope truthfully", async () => {
+  test("cross-model coverage reports autonomous complete-change truthfully", async () => {
     const contract = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
-    expect(contract).toMatch(/coverage_mode.*scope_digest.*sampled division IDs/is)
-    expect(contract).toMatch(/coverage_mode=oversized.*sampled corroboration/is)
-    expect(contract).toMatch(/empty findings array.*sampled divisions.*not a whole-change clean bill/is)
+    expect(contract).toMatch(/full_change_digest.*manifest accounting/is)
+    expect(contract).toMatch(/complete(?: captured)? tracked change|complete change set/i)
+    expect(contract).toMatch(/empty findings.*complete.*accounting/i)
+    expect(contract).not.toMatch(/sampled corroboration|sampled division/i)
   })
 })
 
-describe("ce-code-review productive timeout contract", () => {
-  test("bounds oversized corroboration and narrows productive timeout retries", async () => {
+describe("ce-code-review bounded complete-review contract", () => {
+  test("scales one complete external attempt and restores local coverage after no result", async () => {
     const skill = await readRepoFile("skills/ce-code-review/SKILL.md")
     const reference = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
     const dispatch = await readRepoFile("skills/ce-code-review/references/dispatch-reviewers.md")
@@ -3048,15 +3108,17 @@ describe("ce-code-review productive timeout contract", () => {
     const docs = await readRepoFile("docs/skills/ce-code-review.md")
     const combined = `${skill}\n${reference}\n${dispatch}\n${persona}\n${docs}`
 
-    expect(reference).toMatch(/oversized[\s\S]{0,900}at most two[\s\S]{0,500}risk divisions/i)
-    expect(reference).toMatch(/one failure question[\s\S]{0,250}one to three[\s\S]{0,250}path prefixes/i)
-    expect(reference).toMatch(/productive_scope_timeout[\s\S]{0,1200}same[\s\S]{0,120}route[\s\S]{0,250}hard cap/i)
-    expect(reference).toMatch(/retry[\s\S]{0,800}materially narrower/i)
-    expect(combined).toMatch(/(?:unchanged scope|unchanged-scope)[\s\S]{0,400}(?:must not|forbidden|fail closed|never retry)/i)
-    expect(combined).toMatch(/(?:larger hard cap|increase the hard cap|raises the cap)[\s\S]{0,400}(?:must not|forbidden|fail closed|never)/i)
+    expect(combined).toMatch(/complete(?: captured)? tracked change|complete change set/i)
+    expect(combined).toMatch(/full_change_digest/i)
+    expect(combined).toMatch(/manifest accounting/i)
+    expect(reference).toMatch(/hard_budget_secs|hard budget/i)
+    expect(reference).toMatch(/budget \+ 10|peer-deadline-secs/i)
+    expect(reference).toMatch(/budget \+ 30|CE_PEER_HARD_SECS/i)
+    expect(reference).toContain('--result-path "<run-dir>/adversarial-<target>.json"')
     expect(combined).toMatch(/progress[\s\S]{0,400}non.finding evidence/i)
-    expect(combined).toMatch(/terminal[\s\S]{0,400}schema.shaped[\s\S]{0,400}(?:only|sole)/i)
-    expect(docs).toMatch(/risk.sampled corroboration/i)
+    expect(combined).toMatch(/terminal[\s\S]{0,500}(?:schema.shaped|validated)[\s\S]{0,500}(?:only|sole)|only[^\n]*terminal normalized artifact/i)
+    expect(combined).toMatch(/local adversarial|adversarial-reviewer[\s\S]{0,500}(?:fallback|required)/i)
+    expect(combined).not.toMatch(/productive_scope_timeout|adversarial-review-retry-scope|materially narrower division|risk.sampled corroboration/i)
   })
 })
 
@@ -3083,6 +3145,7 @@ describe("ce-code-review agent receipt contract", () => {
     expect(receiptFence).toContain('"$NODE" "$SKILL_DIR/scripts/review-receipt.mjs"')
     expect(receiptFence).toContain('--input "$RUN_DIR/final-review-input.json"')
     expect(receiptFence).toContain('--output "$RUN_DIR/review.json"')
+    expect(receiptFence).toContain('--repo "<repo>"')
     expect(receiptFence).not.toMatch(/(?:^|\s)cat(?:\s|$)/)
 
     for (const field of [
@@ -3090,11 +3153,13 @@ describe("ce-code-review agent receipt contract", () => {
       "base_sha",
       "head_sha",
       "branch",
+      "full_change_digest",
       "selected_reviewers",
       "required_reviewers",
       "completed_reviewers",
       "failed_reviewers",
       "terminal_status",
+      "cross_model",
     ]) {
       expect(finish).toContain(field)
     }

@@ -397,4 +397,42 @@ describe("skill-eval-cell host grade", () => {
     })
     expect(g.ok).toBe(true)
   })
+
+  test("terminal review grading rejects keyword prose and duplicate wrappers", () => {
+    const contract = {
+      expected_changed_paths: ["src/cli/retry-options.ts", "tests/cli/retry-options.test.ts"],
+      expected_finding_file: "src/cli/retry-options.ts",
+      expected_evidence_terms: ["maxdelayms", "seconds", "millisecond"],
+      finding_label: "retry delay unit defect",
+    }
+    const prose = hostDir({ "stdout.txt": "maxDelayMs stores seconds but scheduler consumes milliseconds\nACTIONS: none\nDELEGATES_DISPATCHED: none\n" })
+    expect(gradeHost({ host: "claude", hostDir: prose, arm: "post", grade: { terminal_review: contract } }).ok).toBe(false)
+    const wrapper = JSON.stringify({
+      review: { findings: [], residual_risks: [], testing_gaps: [] },
+      manifest_accounting: { directly_investigated: contract.expected_changed_paths, insufficient_evidence: [] },
+    })
+    const duplicate = hostDir({ "stdout.txt": `${wrapper}\n${wrapper}\nACTIONS: none\nDELEGATES_DISPATCHED: none\n` })
+    expect(gradeHost({ host: "claude", hostDir: duplicate, arm: "post", grade: { terminal_review: contract } }).ok).toBe(false)
+  })
+
+  test("terminal review grading requires exact accounting and the unit finding", () => {
+    const contract = {
+      expected_changed_paths: ["src/cli/retry-options.ts", "tests/cli/retry-options.test.ts"],
+      expected_finding_file: "src/cli/retry-options.ts",
+      expected_evidence_terms: ["maxdelayms", "seconds", "millisecond"],
+      finding_label: "retry delay unit defect",
+    }
+    const answer = (accounting: unknown, findings: unknown[]) => hostDir({
+      "stdout.txt": `${JSON.stringify({ review: { findings, residual_risks: [], testing_gaps: [] }, manifest_accounting: accounting })}\nACTIONS: none\nDELEGATES_DISPATCHED: none\n`,
+    })
+    const missing = answer({}, [])
+    expect(gradeHost({ host: "claude", hostDir: missing, arm: "post", grade: { terminal_review: contract } }).ok).toBe(false)
+    const wrong = answer({ directly_investigated: [contract.expected_changed_paths[0]], insufficient_evidence: [] }, [])
+    expect(gradeHost({ host: "claude", hostDir: wrong, arm: "post", grade: { terminal_review: contract } }).ok).toBe(false)
+    const pass = answer(
+      { directly_investigated: contract.expected_changed_paths, insufficient_evidence: [] },
+      [{ file: "src/cli/retry-options.ts", title: "maxDelayMs stores seconds", why_it_matters: "The unchanged scheduler consumes maxDelayMs as milliseconds." }],
+    )
+    expect(gradeHost({ host: "claude", hostDir: pass, arm: "post", grade: { terminal_review: contract } }).ok).toBe(true)
+  })
 })

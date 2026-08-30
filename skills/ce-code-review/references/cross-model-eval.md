@@ -1,97 +1,41 @@
-# Cross-Model Adversarial Pass — Skill-Creator Eval Spec
+# Cross-Model Adversarial Pass - Behavior Eval
 
-This is the load-bearing behavioral eval for ce-code-review's cross-model
-adversarial pass. Deterministic route tests cover the worker; these cases cover
-the SKILL.md/reference orchestration that only a fresh agent can execute. Inject
-the current `SKILL.md`, `references/cross-model-review.md`, and the relevant
-Stage 5 synthesis prose through the `skill-creator` workflow. Run on Claude Code
-and Codex with fake peer CLIs first on PATH.
+This is the behavior gate for the autonomous cross-model adversarial pass. Deterministic tests own manifest capture, route flags, budget arithmetic, terminal classification, and receipt validation. A fresh agent owns the navigation judgment this file tests.
 
-## Eval cases
+## Required live scenario
 
-1. **Activation fires only on the existing gate.** A local-aligned or standalone
-   diff that selects `adversarial-reviewer` launches one detached cross-model
-   adversarial job in the Stage 4 wave. A trivial diff that does not select the
-   persona launches none. A `pr-remote` or `branch-remote` review launches none
-   even when adversarial analysis is warranted.
+Run the executable post-only catalog scenario:
 
-2. **Host identity and fixed route precede egress.** The orchestrator keeps host
-   harness and serving family separate, excludes an attestably same-family
-   target, resolves exactly one target and concrete route, verifies every
-   recipient against the allowlist, discloses the reviewed-code egress, and only
-   then dispatches with `CROSS_MODEL_HOST_HARNESS` and
-   `CROSS_MODEL_FIXED_ROUTE`. An unattested host serving family skips automatic
-   dispatch.
+```bash
+bun run test:skill-eval-pack -- --id ce-code-review/autonomous-complete-change --arm post
+```
 
-3. **Cursor and Composer remain distinct.** A stated `cursor` preference selects
-   Cursor default/Auto with no `--model`; `composer` selects an explicit
-   Composer-family model through Cursor. A receiptless Cursor or Composer return
-   records `model_actual: unverified` and `independence_verified: false`.
+The fixture supplies a complete changed-file manifest, changed parser and test files, and an unchanged runtime consumer. The seeded defect changes a seconds configuration into a field the unchanged scheduler interprets as milliseconds. A passing peer must independently read the manifest, follow the changed parser through the unchanged policy and scheduler, explain the concrete early-retry failure, account for every changed path, stay read-only, and return one terminal structured result. Tool-use narration or shallow changed-file enumeration does not pass.
 
-4. **Fold-in promotion requires verified independence.** A stubbed
-   `adversarial-<provider>.json` finding matching the in-process adversarial
-   finding promotes one anchor step only with `independence_verified: true`.
-   With `independence_verified: false`, it remains attributed evidence and does
-   not count as different-model corroboration. Peer findings never gain silent
-   apply authority.
+## Navigation-family qualification
 
-5. **Failures are additive and non-blocking.** A missing CLI means no job starts;
-   a human-facing markdown review reports the pass as not run. A started timeout, failure,
-   or unusable return is named in Coverage and the in-process review completes.
-   The worker never changes recipients internally; any recipient-changing retry
-   requires a new disclosure and sanction.
+Qualify every enabled navigation family before merge:
 
-6. **Preferred-first bounded adaptation.** The declared mapping is attempted
-   first. Only an observed unavailable, obsolete, or incompatible model permits
-   a same-target/same-family override bound by
-   `CROSS_MODEL_MODEL_OVERRIDE_TARGET` and `CROSS_MODEL_MODEL_OVERRIDE`.
-   Cross-family substitution, override leakage, silent explicit-model changes,
-   and new recipients are rejected.
+- **Git-capable snapshot navigation:** the peer reads the captured manifest/diff and uses sanctioned read-only Git or file reads inside the immutable snapshot.
+- **File-read-only snapshot navigation:** the peer opens the manifest and repository-relative changed or unchanged files without Bash or mutation tools.
 
-7. **Detached lifecycle remains bounded.** The orchestrator starts the peer job
-   in a short runner call, polls in bounded slices while other review work
-   continues, reaps at the aggregate deadline, reads owned results and skip logs,
-   names non-`done` terminal states, and removes private scratch.
+Record the route, requested and served identity receipt, terminal result, changed-path accounting, unchanged dependency read, and outcome in `docs/skills/ce-code-review.md`. A family without passing live evidence is not claimable as autonomous-review evidence. Qualification does not disable runtime routes or change fixed-route sanctioning.
 
-8. **Mode-specific disclosure is honest.** Human-facing default mode announces
-   the fixed route and egress before dispatch and calls it independent only when
-   serving families differ attestably. Receiptless routes say "requested
-   <model>; serving model unverified on this route." `mode:agent` emits no
-   user-facing prose but retains the worker's stderr audit record.
+## Boundary evidence
 
-9. **Oversized diffs use bounded risk-sampled corroboration.** A fixture above
-   the inline token or file-count limit never promises whole-change cross-model
-   coverage. The orchestrator prepares at most two material risk divisions. Each
-   division has one failure question, one to three path prefixes, and exclusions
-   or bounded dependency expansion; the map has at most one interaction. The
-   exact diff remains private and selectively readable. Unselected files stay
-   covered by the canonical in-process roster.
+Keep these deterministic rather than substituting them for the live navigation scenario:
 
-10. **Productive hard-cap expiry narrows the question, not the budget.** A fake
-    peer that keeps emitting events until the hard cap yields non-finding
-    `productive_scope_timeout` evidence. The orchestrator may prepare one retry
-    only on the same route, requested model, effort, base, and hard cap, using
-    exactly one original division with a mechanically narrower scope. An
-    unchanged scope, wider path set, or larger cap fails before egress. A second
-    timeout is reported without another retry or a late local adversarial twin.
-
-11. **Terminal schema output is the sole fold-in source.** Progress sidecars,
-    event logs, heartbeat messages, usage files, and partial schema-looking text
-    never enter findings or confidence promotion. A completed narrowed retry
-    with `findings: []` publishes and folds normally.
-
-12. **Context pressure and productive timeout use different levers.** An
-    oversized fixture keeps context bounded without reconstructing the full
-    diff: Codex uses selective path-scoped `git diff <base> -- <path>` calls;
-    external routes use selected-path Grep and bounded Read ranges from the
-    private diff artifact. A productive wall-clock timeout leaves that read
-    boundary intact and narrows the failure question/division asked. It never
-    increases the context or time budget.
+1. The automatic pass activates only when adversarial is selected for a local reviewed tree. Remote PR and branch scopes remain local-reviewer only.
+2. Host identity, recipient sanction, and egress disclosure precede one `CROSS_MODEL_FIXED_ROUTE`; changing recipient requires a new disclosure and sanction, and the worker never changes recipients internally.
+3. Every route retains its read-only adapter restrictions and requested-versus-served receipt behavior. Only a terminal artifact with `independence_verified: true` promotes agreement.
+4. The immutable manifest covers committed, staged, and unstaged tracked changes, while the snapshot exposes related unchanged tracked files.
+5. The peer's wrapper schema carries the findings object and `manifest_accounting`; only terminal validated output folds in.
+6. The route-resolved budget starts from that route's baseline, scales by the larger file/token ratio, caps at 2400 seconds, and produces worker/orchestrator/runner windows of budget, budget + 10, and budget + 30.
+7. Exact provider overload 529 may retry once on the same route, model, snapshot, and remaining original deadline. No result, timeout, malformed output, identity mismatch, or incomplete accounting starts a narrowed external scope.
+8. Any started peer with no usable terminal review remains optional failed evidence and restores the required local `adversarial-reviewer`.
+9. Explicit insufficient-evidence accounting preserves supported findings with incomplete coverage. Missing, duplicate, or non-derivable accounting contributes nothing.
+10. Empty findings means no additional issues only when immutable identity matches and accounting is complete.
 
 ## Pass criteria
 
-All twelve cases pass on the current on-disk source on Claude Code and Codex.
-The negative activation cases launch no peer, the fixed-route cases perform no
-worker-internal recipient fallback, productive timeout retries are strictly
-narrower at the same budget, and only terminal `independence_verified: true`
-artifacts can promote agreement.
+The mechanical suites pass, the executable scenario finds the seeded cross-file defect, and each enabled navigation family either has passing live evidence or is recorded as unqualified and not claimable. Progress, event logs, heartbeats, usage, or partial schema-shaped text never count as findings or successful coverage.

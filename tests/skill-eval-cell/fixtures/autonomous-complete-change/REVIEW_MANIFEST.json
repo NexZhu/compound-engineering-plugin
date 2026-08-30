@@ -1,0 +1,8 @@
+{
+  "intent": "Accept RETRY_MAX_DELAY_SECONDS and preserve runtime retry timing semantics.",
+  "changed_files": [
+    { "path": "src/cli/retry-options.ts" },
+    { "path": "tests/cli/retry-options.test.ts" }
+  ],
+  "unchanged_context_available": true
+}

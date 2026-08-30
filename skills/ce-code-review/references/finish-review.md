@@ -146,11 +146,14 @@ Emit **one raw JSON object** as the primary response — a single bare JSON valu
 
 - `base_sha`: the concrete resolved diffable base SHA, never the logical `pr:N` scope marker or an unresolved raw `base:` value. For `pr-remote`, use the computed merge base established in Stage 1 from the immutable fetched `baseRefOid` and `headRefOid` endpoints, not `baseRefOid` (the base branch tip). For standalone, `base:`, `local-aligned`, and `branch-remote`, use the actual merge base resolved in Stage 1.
 - `branch` and `head_sha`: the reviewed scope identity captured before dispatch. For standalone, `base:`, and `local-aligned`, use the checkout branch and `HEAD`. For `pr-remote` and `branch-remote`, use the reviewed head branch/ref identity and concrete reviewed head SHA resolved in Stage 1, not the unrelated checkout.
-- `selected_reviewers`: the terminal materialized roster. Start with the Stage 3d roster. A started peer remains selected even when it fails. When the owning recovery contract restores the in-process adversarial lens, add `adversarial-reviewer` before dispatch; a same-identity narrowed retry adds no reviewer.
+- `selected_reviewers`: the terminal materialized roster. Start with the Stage 3d roster. A started peer remains selected even when it fails. When the owning recovery contract restores the in-process adversarial lens, add `adversarial-reviewer` before dispatch.
 - `required_reviewers`: every selected in-process reviewer, including a restored local adversarial reviewer. Cross-model peers remain optional unless `ce-code-review` explicitly changes the classification.
 - `completed_reviewers`: only canonical selected reviewers with valid returns actually folded into synthesis.
 - `failed_reviewers`: every selected reviewer that failed, timed out, or returned malformed output, as `{ "reviewer": "<canonical identity>", "reason": "<non-empty reason>", "required": <canonical boolean> }`. Every selected reviewer must appear in exactly one of `completed_reviewers` or `failed_reviewers`; no terminal outcome may name an unselected reviewer. Top-level `reviewers` must materialize exactly this terminal roster.
 - `terminal_status`: `complete` means every required reviewer completed and no required reviewer failed. A recorded optional failure (`required: false`) does not degrade `complete`. Use `degraded` only when at least one reviewer produced a usable completed return but a required reviewer failed. Use `failed` when dispatch began but no reviewer produced a usable completed return.
+- `full_change_digest`: the canonical digest from the captured local tracked-change manifest for local standalone, `base:`, and `local-aligned` review. For `pr-remote` and `branch-remote`, use the Stage 1 scope helper's `scope_digest`, which binds the verified diff endpoints and sorted changed-path inventory without inventing peer evidence.
+- `changed_paths`: the sorted canonical changed-path inventory from the same immutable scope capture. Top-level `scope.changed_paths` carries the identical list, and `scope.files_changed` equals its length. Receipt validation binds terminal peer accounting to this inventory; a digest alone cannot prove path-by-path accounting.
+- `cross_model`: machine evidence with `status: complete | incomplete | not_started`. Started evidence carries base/head/branch/`full_change_digest`, recorded route budget, route/model receipt, producer-attested `host_serving_family` and `serving_family`, derived independence state, terminal reason when incomplete, and manifest accounting. A complete state has no insufficient-evidence paths. A not-started state carries only its exact reason. The same object appears under top-level `coverage.cross_model`; recorded budget metadata is not recomputed during serialization.
 
 Top-level `status` and `review_receipt.terminal_status` must agree on `complete`, `degraded`, and post-dispatch `failed` paths. `required_reviewers`: downstream callers must not infer requiredness from reviewer names, providers, route suffixes, selected membership, or failure state, and must not reconstruct it. `ce-code-review` owns the classification. Once any reviewer dispatch begins, retain the receipt on complete, degraded, and failed `mode:agent` completions. Only failures or skips before dispatch may use the existing minimal `{ "status", "reason" }` shape.
 
@@ -159,7 +162,7 @@ Validate and serialize through the bundled deterministic helper. Resolve `SKILL_
 ```bash
 SKILL_DIR="<absolute path of the directory containing the SKILL.md you just read>";
 NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$NODE" ] || { echo "no working Node runtime on PATH" >&2; exit 1; };
-"$NODE" "$SKILL_DIR/scripts/review-receipt.mjs" --input "$RUN_DIR/final-review-input.json" --output "$RUN_DIR/review.json"
+"$NODE" "$SKILL_DIR/scripts/review-receipt.mjs" --input "$RUN_DIR/final-review-input.json" --output "$RUN_DIR/review.json" --repo "<repo>"
 ```
 
 Write the assembled, unserialized final object to `$RUN_DIR/final-review-input.json` as the helper's input. Do not reserialize, pretty-print, edit, reconstruct, or separately read its output. The helper canonicalizes once, atomically writes one JSON object plus its terminating newline to `review.json`, and emits those identical bytes to stdout in the same process. The payload on disk must byte-match the emitted JSON object. A nonzero helper tool result is a failure; interpret that result outside the command rather than adding shell redirects, chaining, pipelines, or follow-up commands. The helper invocation above is the last tool call.
@@ -171,13 +174,14 @@ Minimum shape:
 ```json
 {
   "status": "complete",
-  "verdict": "Ready to merge | Ready with fixes | Not ready",
   "scope": {
     "base": "<merge-base sha, pr:NNN marker, or base: ref>",
     "branch": "<reviewed branch or ref identity>",
     "head_sha": "<concrete reviewed head SHA>",
     "pr_url": "<url or null>",
-    "files_changed": 0
+    "files_changed": 0,
+    "changed_paths": [],
+    "full_change_digest": "<64-character canonical tracked-change digest>"
   },
   "intent": "<2-3 line summary>",
   "intent_confidence": "explicit | inferred | uncertain",
@@ -192,20 +196,22 @@ Minimum shape:
   "deployment_notes": [],
   "residual_risks": [],
   "testing_gaps": [],
-  "coverage": {},
+  "coverage": {"cross_model": {"status": "not_started", "terminal_reason": "<exact reason>"}},
   "artifact_path": "<resolved-run-dir>",
   "run_id": "<run-id>",
   "review_receipt": {
     "base_sha": "<resolved concrete base SHA>",
     "head_sha": "<concrete reviewed head SHA captured before dispatch>",
     "branch": "<reviewed branch or ref identity captured before dispatch>",
+    "full_change_digest": "<64-character canonical tracked-change digest>",
     "selected_reviewers": ["<canonical reviewer identity>"],
     "required_reviewers": ["<required in-process reviewer identity>"],
     "completed_reviewers": ["<canonical reviewer identity>"],
     "failed_reviewers": [
       {"reviewer": "<identity>", "reason": "<failure>", "required": true}
     ],
-    "terminal_status": "complete"
+    "terminal_status": "complete",
+    "cross_model": {"status": "not_started", "terminal_reason": "<exact reason>"}
   }
 }
 ```
@@ -274,9 +280,9 @@ Always write run artifacts under the resolved `<run-dir>`:
 - actionable findings list
 - advisory outputs
 - per-agent `{reviewer_name}.json` from Stage 4
-- `adversarial-review-constraints.md` when the cross-model route starts — the host-vetted project review criteria, separate from review data
-- `adversarial-review-brief.md` when the cross-model route starts — the orchestrator's compact semantic divisions, never a copied diff
-- `report.md` — the rendered markdown report exactly as presented to the user (default mode only), so format and numbering stay auditable after the run
+- `adversarial-review-constraints.md` when the cross-model route starts — host-vetted project review criteria, separate from review data
+- `adversarial-review-manifest.json`, `adversarial-review.diff`, and `adversarial-review-snapshot/` when the cross-model route starts — the immutable complete tracked review input and peer workspace
+- `adversarial-<provider>-progress.json` when a started peer produces no usable terminal result — incomplete identity-bound non-finding evidence
 
 `metadata.json` minimum fields:
 

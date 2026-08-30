@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
 import os
 import re
 import subprocess
@@ -122,6 +123,7 @@ def fail_closed(reason: str, learnings_corpus: bool = False) -> dict[str, object
         "exec_lines": None,
         "uncounted_files": 1,
         "changed_files": [],
+        "scope_digest": None,
         "signals": [],
         "test_files_changed": False,
         "agent_surface": False,
@@ -153,14 +155,15 @@ def main() -> int:
             print(json.dumps(fail_closed("merge base unavailable or ambiguous", learnings_corpus), sort_keys=True))
             return 0
         diff_args = [merge_base, args.head]
-
-    names = git("diff", "--name-only", *diff_args)
-    numstat = git("diff", "--numstat", *diff_args)
+    names = git("diff", "--name-only", "--no-renames", *diff_args)
+    numstat = git("diff", "--numstat", "--no-renames", *diff_args)
     if names.returncode != 0 or numstat.returncode != 0:
         print(json.dumps(fail_closed("git diff failed", learnings_corpus), sort_keys=True))
         return 0
 
     files = sorted(line for line in names.stdout.splitlines() if line)
+    digest_payload = json.dumps({"base": diff_args[0], "head": diff_args[1] if len(diff_args) > 1 else None, "changed_files": files}, separators=(",", ":"), sort_keys=True).encode()
+    scope_digest = hashlib.sha256(digest_payload).hexdigest()
     executable_lines = 0
     for line in numstat.stdout.splitlines():
         parts = line.split("\t")
@@ -188,6 +191,7 @@ def main() -> int:
         "exec_lines": executable_lines,
         "uncounted_files": uncounted,
         "changed_files": files,
+        "scope_digest": scope_digest,
         "signals": signals,
         "test_files_changed": any(TEST_PATTERN.search(file) for file in files),
         "agent_surface": any(AGENT_SURFACE_PATTERN.search(file) for file in files),

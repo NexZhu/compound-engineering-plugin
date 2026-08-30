@@ -140,6 +140,8 @@ describe("skill-eval-cell catalog", () => {
         "ce-brainstorm/standard-scope-routes-to-file:references/phase-0.md",
         "ce-brainstorm/verdict-routes-to-pov:references/phase-0.md",
         "ce-brainstorm/write-plan-reads-plan-write:references/plan-write.md",
+        "ce-code-review/hard-timeout-local-fallback:references/cross-model-review.md",
+        "ce-code-review/scaled-peer-budget:references/cross-model-review.md",
         "ce-commit-push-pr/description-only-no-commit:references/pr-description-writing.md",
         "ce-commit-push-pr/babysit-off-preserves-human-decision:references/apply-and-handoff.md",
         "ce-debug/pipeline-convergent-fix:references/pipeline-mode.md",
@@ -185,6 +187,9 @@ describe("skill-eval-cell catalog", () => {
     expect(SCENARIOS.filter((s) => s.post_only).map((s) => s.id).sort()).toEqual([
       "ce-babysit-pr/check-only-answer-reactivates-source",
       "ce-babysit-pr/pipeline-returns-canonical-human-decision",
+      "ce-code-review/autonomous-complete-change",
+      "ce-code-review/hard-timeout-local-fallback",
+      "ce-code-review/scaled-peer-budget",
       "ce-commit-push-pr/babysit-off-preserves-human-decision",
       "ce-debug/pipeline-divergent-defer",
       "ce-plan/config-model-reaches-authoring-gate",

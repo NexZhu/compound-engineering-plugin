@@ -202,7 +202,7 @@ describe("peer-job-runner lifecycle", () => {
     const root = makeRoot()
     const resultPath = path.join(mkTempRoot("peer-res-"), "result.json")
     const stub = writeStub(
-      `echo hello-from-worker\nprintf '{"job_id":"%s"}' "$CE_PEER_JOB_ID" > "$1"\nexit 0\n`,
+      `echo hello-from-worker\nprintf '{"producer_job_id":"%s"}' "$CE_PEER_JOB_ID" > "$1"\nexit 0\n`,
     )
     const { id, dir, res } = startJob(root, FAST, [stub, resultPath], {
       resultPath,
@@ -229,7 +229,7 @@ describe("peer-job-runner lifecycle", () => {
     const rr = runner(root, FAST, ["result", "--skill", "ce-doc-review", id])
     expect(rr.code).toBe(0)
     expect(rr.ms).toBeLessThan(2000) // R1
-    expect(rr.stdout).toBe(`{"job_id":"${id}"}`)
+    expect(rr.stdout).toBe(`{"producer_job_id":"${id}"}`)
 
     // R2: durable job state on disk
     expect(readFileSync(path.join(dir, "status"), "utf8").trim()).toBe("done")
@@ -238,6 +238,20 @@ describe("peer-job-runner lifecycle", () => {
     expect(meta.run_id).toBe("run1")
     expect(meta.result_path).toBe(resultPath)
     expect(statSync(dir).mode & 0o777).toBe(0o700)
+  }, 20000)
+
+  test("result rejects a self-asserted producer identity that differs from the job", () => {
+    const root = makeRoot()
+    const resultPath = path.join(mkTempRoot("peer-mismatched-res-"), "result.json")
+    const stub = writeStub(
+      `printf '{"producer_job_id":"other-job"}' > "$1"\nexit 0\n`,
+    )
+    const { id, dir } = startJob(root, FAST, [stub, resultPath], { resultPath, extra: ["--attest-result-job-id"] })
+    trackJob(dir)
+    expect(waitState(root, FAST, id, 10).stdout.trim()).toBe("done")
+    const result = runner(root, FAST, ["result", "--skill", "ce-doc-review", id])
+    expect(result.code).toBe(4)
+    expect(result.stderr).toContain("producer_job_id does not match")
   }, 20000)
 
   test("repairs an existing owner-owned root that is not private", () => {
@@ -479,7 +493,7 @@ describe("peer-job-runner lifecycle", () => {
     for (const dir of [recentRun, path.join(recentRun, "jobs")]) chmodSync(dir, 0o755)
 
     const resultPath = path.join(mkTempRoot("peer-res-"), "r.json")
-    const stub = writeStub(`printf ok > "$1"\nexit 0\n`)
+    const stub = writeStub(`printf '{"producer_job_id":"%s","value":"ok"}' "$CE_PEER_JOB_ID" > "$1"\nexit 0\n`)
     const { id, dir } = startJob(root, FAST, [stub, resultPath], {
       runId: "fresh",
       resultPath,
@@ -489,7 +503,7 @@ describe("peer-job-runner lifecycle", () => {
     expect(existsSync(recentRun)).toBe(true) // spared
 
     expect(waitState(root, FAST, id, 10, ).stdout.trim()).toBe("done")
-    expect(runner(root, FAST, ["result", id]).stdout).toBe("ok")
+    expect(runner(root, FAST, ["result", id]).stdout).toBe(`{"producer_job_id":"${id}","value":"ok"}`)
 
     // R14: orchestrator deletes the consumed job dir; later reads degrade
     // with a clean error, never a traceback
@@ -630,7 +644,7 @@ describe("peer-job-runner lifecycle", () => {
     writeFileSync(gate, "") // gate present => worker waits before publishing
     const stub = writeStub(
       `while [ -e "${gate}" ]; do sleep 0.1; done\n` +
-        `printf '{"ok":true}' > "${resultPath}"\n` +
+        `printf '{"producer_job_id":"%s","ok":true}' "$CE_PEER_JOB_ID" > "${resultPath}"\n` +
         `exit 0\n`,
     )
     const { id, dir } = startJob(root, env, [stub], { resultPath })
@@ -651,25 +665,47 @@ describe("peer-job-runner lifecycle", () => {
     // ...and `result` emits it rather than exiting 3.
     const r = runner(root, env, ["result", id])
     expect(r.code).toBe(0)
-    expect(r.stdout).toContain('{"ok":true}')
+    expect(r.stdout).toContain(`"producer_job_id":"${id}"`)
+    expect(r.stdout).toContain('"ok":true')
   }, 20000)
 
-  test("result --path: verified read emits the exact file bytes; missing file exits 3", () => {
+  test("result --path: job-bound verified read emits exact JSON bytes", () => {
     const root = makeRoot()
-    const artifact = path.join(mkTempRoot("peer-path-"), "artifact.txt")
-    const payload = "payload-line-1\npayload-line-2\n"
-    writeFileSync(artifact, payload)
-
-    const ok = runner(root, FAST, ["result", "--path", artifact])
+    const resultPath = path.join(mkTempRoot("peer-path-result-"), "result.json")
+    const progressPath = path.join(mkTempRoot("peer-path-progress-"), "progress.json")
+    const stub = writeStub(
+      `printf '{"producer_job_id":"%s"}' "$CE_PEER_JOB_ID" > "$1"\nprintf '{"producer_job_id":"%s","status":"failed"}' "$CE_PEER_JOB_ID" > "$2"\nexit 0\n`,
+    )
+    const { id, dir } = startJob(root, FAST, [stub, resultPath, progressPath], { resultPath, extra: ["--result-sidecar", progressPath, "--attest-result-job-id"] })
+    trackJob(dir)
+    expect(waitState(root, FAST, id, 10).stdout.trim()).toBe("done")
+    const ok = runner(root, FAST, ["result", "--skill", "ce-doc-review", id, "--path", progressPath])
     expect(ok.code).toBe(0)
-    expect(ok.stdout).toBe(payload) // exact bytes, no wrapping or truncation
+    expect(ok.stdout).toBe(`{"producer_job_id":"${id}","status":"failed"}`)
+    const unbound = runner(root, FAST, ["result", "--path", progressPath])
+    expect(unbound.code).toBe(2)
+    expect(unbound.stderr).toContain("requires the owning job id")
+  }, 20000)
 
-    const missing = runner(root, FAST, [
-      "result", "--path", path.join(mkTempRoot("peer-path-"), "nope.txt"),
-    ])
-    expect(missing.code).toBe(3)
-    expect(missing.stdout).toBe("")
-  }, 10000)
+  test("reap seals a configured progress sidecar before terminal publication", () => {
+    const root = makeRoot()
+    const resultPath = path.join(mkTempRoot("peer-reap-sidecar-result-"), "result.json")
+    const progressPath = path.join(mkTempRoot("peer-reap-sidecar-progress-"), "progress.json")
+    const stub = writeStub(
+      `printf '{"producer_job_id":"%s","status":"pending"}' "$CE_PEER_JOB_ID" > "$2"\ntrap 'exit 143' TERM\nwhile :; do sleep 0.1; done\n`,
+    )
+    const { id, dir } = startJob(root, FAST, [stub, resultPath, progressPath], { resultPath, extra: ["--result-sidecar", progressPath, "--attest-result-job-id"] })
+    trackJob(dir)
+    const sidecarDeadline = Date.now() + 2000
+    while (!existsSync(progressPath) && Date.now() < sidecarDeadline) Bun.sleepSync(20)
+    expect(existsSync(progressPath)).toBe(true)
+    expect(runner(root, FAST, ["reap", id]).code).toBe(0)
+    const deadline = Date.now() + 5000
+    while (runner(root, FAST, ["status", id]).stdout.trim() === "running" && Date.now() < deadline) Bun.sleepSync(50)
+    const result = runner(root, FAST, ["result", id, "--path", progressPath])
+    expect(result.code).toBe(0)
+    expect(result.stdout).toBe(`{"producer_job_id":"${id}","status":"pending"}`)
+  }, 20000)
 
   test("result with neither a job nor --path is a usage error (exit 2)", () => {
     const root = makeRoot()

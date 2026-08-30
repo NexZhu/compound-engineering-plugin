@@ -46,6 +46,7 @@ describe("ce-code-review deterministic mechanics", () => {
     expect(scope.uncounted_files).toBe(1)
     expect(scope.changed_files).toEqual(["docs/note.md", "service.ts"])
     expect(scope.lite_eligible).toBe(false)
+    expect(scope.scope_digest).toMatch(/^[0-9a-f]{64}$/)
   })
 
   test("scope helper emits UNKNOWN-equivalent state for an invalid endpoint", () => {
@@ -157,6 +158,17 @@ describe("ce-code-review deterministic mechanics", () => {
     expect(scope.signals).toEqual([])
     expect(scope.test_files_changed).toBe(false)
     expect(scope.exec_lines).toBe(1)
+    expect(scope.scope_digest).toMatch(/^[0-9a-f]{64}$/)
+  })
+
+  test("scope helper represents renames as deleted and added paths", () => {
+    const { dir, base } = fixtureRepo()
+    git(dir, "mv", "service.ts", "renamed-service.ts")
+    const result = run("python3", [SCOPE_SCRIPT, "--base", base], dir)
+    expect(result.status).toBe(0)
+    const scope = JSON.parse(result.stdout)
+    expect(scope.changed_files).toEqual(["renamed-service.ts", "service.ts"])
+    expect(scope.scope_digest).toMatch(/^[0-9a-f]{64}$/)
   })
 
   test("findings helper validates, exact-deduplicates, gates, sorts, and numbers", () => {

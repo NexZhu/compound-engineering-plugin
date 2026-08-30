@@ -18,7 +18,7 @@ BASE=$(git merge-base HEAD "$BASE_ARG" 2>/dev/null) || BASE="$BASE_ARG"
 Then produce the same output as the other paths:
 
 ```
-echo "BASE:$BASE" && echo "FILES:" && git diff --name-only $BASE && echo "DIFF:" && git diff -U10 $BASE && echo "UNTRACKED:" && git ls-files --others --exclude-standard
+echo "BASE:$BASE" && echo "FILES:" && git diff --name-only --no-renames $BASE && echo "DIFF:" && git diff -U10 $BASE && echo "UNTRACKED:" && git ls-files --others --exclude-standard
 ```
 
 This path works with any ref — a SHA, `origin/main`, a branch name. Callers reviewing the current checkout should pass explicit `base:` when auto-detection is unnecessary. **Do not combine `base:` with a PR number or branch target.** If both are present, stop with an error: "Cannot use `base:` with a PR number or branch target — `base:` implies the current checkout is already the correct branch. Pass `base:` alone, or pass the target alone and let scope detection resolve the base."
@@ -59,8 +59,8 @@ Set `BASE:` to `pr:<number-or-url>` (logical marker — not a git SHA). Set `UNT
 
 **Diff by scope mode** (do not mix remote and local diffs — contradictory hunks cause false positives):
 
-- **`local-aligned`:** Resolve `<resolved-base-ref>` from `baseRefName` (fetch if needed). Compute `BASE=$(git merge-base HEAD <resolved-base-ref>)`, then set `FILES:` from `git diff --name-only $BASE` and `DIFF:` from `git diff -U10 $BASE` (includes committed, staged, and unstaged changes on the PR branch). Do **not** call `gh pr diff` or append remote hunks — when unpushed fixes exist, the local tree is canonical. Note in Coverage: `scope: local-aligned (PR; local tree diff)`.
-- **`pr-remote`:** Do not materialize `FILES:` or `DIFF:` until the immutable endpoint helper below succeeds. Then set `FILES:` from `git diff --name-only "$PR_BASE_REF" "$PR_HEAD_REF"` and `DIFF:` from `git diff -U10 "$PR_BASE_REF" "$PR_HEAD_REF"`. These fetched refs are the canonical remote snapshot; do not call `gh pr diff`, reuse the earlier mutable `files` array as review scope, or mix GitHub diff output with the immutable source refs.
+- **`local-aligned`:** Resolve `<resolved-base-ref>` from `baseRefName` (fetch if needed). Compute `BASE=$(git merge-base HEAD <resolved-base-ref>)`, then set `FILES:` from `git diff --name-only --no-renames $BASE` and `DIFF:` from `git diff -U10 $BASE` (includes committed, staged, and unstaged changes on the PR branch). Do **not** call `gh pr diff` or append remote hunks — when unpushed fixes exist, the local tree is canonical. Note in Coverage: `scope: local-aligned (PR; local tree diff)`.
+- **`pr-remote`:** Do not materialize `FILES:` or `DIFF:` until the immutable endpoint helper below succeeds. Then set `FILES:` from `git diff --name-only --no-renames "$PR_BASE_REF" "$PR_HEAD_REF"` and `DIFF:` from `git diff -U10 "$PR_BASE_REF" "$PR_HEAD_REF"`. These fetched refs are the canonical remote snapshot; do not call `gh pr diff`, reuse the earlier mutable `files` array as review scope, or mix GitHub diff output with the immutable source refs.
 
 For **`pr-remote`**, compute the merge base from immutable PR base/head OIDs before reviewer dispatch. Run the bundled helper once with the repository root, the PR's Git remote, the PR number as the run namespace, and the `baseRefOid` / `headRefOid` values:
 
@@ -70,7 +70,7 @@ NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >
 "$NODE" "$SKILL_DIR/scripts/pr-scope.mjs" "<repo>" "<remote>" "<number>" "<baseRefOid>" "<headRefOid>"
 ```
 
-Load the helper JSON fields `base_oid_ref`, `head_oid_ref`, `base_sha`, and `head_sha`, and require `status: ok`. Set `PR_BASE_OID_REF=base_oid_ref`, `PR_HEAD_REF=head_oid_ref`, `PR_BASE_REF=base_sha`, and the receipt's concrete head from `head_sha`; `PR_BASE_REF` and receipt `base_sha` are the computed merge base, not the base branch tip. Materialize `FILES:` and `DIFF:` only from `git diff --name-only "$PR_BASE_REF" "$PR_HEAD_REF"` and `git diff -U10 "$PR_BASE_REF" "$PR_HEAD_REF"`. If the helper or either diff command fails, or helper output is malformed or incomplete, fail before reviewer dispatch. Never fall back to mutable branch names, the unrelated checkout, GitHub's separately fetched patch, or diff-only inspection. Keep `BASE: pr:<number-or-url>` only as the report marker, and include the required `pr-remote`, head-ref, and base-ref fields in the Stage 4 context.
+Load the helper JSON fields `base_oid_ref`, `head_oid_ref`, `base_sha`, and `head_sha`, and require `status: ok`. Set `PR_BASE_OID_REF=base_oid_ref`, `PR_HEAD_REF=head_oid_ref`, `PR_BASE_REF=base_sha`, and the receipt's concrete head from `head_sha`; `PR_BASE_REF` and receipt `base_sha` are the computed merge base, not the base branch tip. Materialize `FILES:` only from `git diff --name-only --no-renames "$PR_BASE_REF" "$PR_HEAD_REF"` and `DIFF:` only from `git diff -U10 "$PR_BASE_REF" "$PR_HEAD_REF"`. If the helper or either diff command fails, or helper output is malformed or incomplete, fail before reviewer dispatch. Never fall back to mutable branch names, the unrelated checkout, GitHub's separately fetched patch, or diff-only inspection. Keep `BASE: pr:<number-or-url>` only as the logical user-supplied scope marker; use `PR_BASE_REF` and `PR_HEAD_REF` for every remote diff and source read.
 
 Reviewers and Stage 5b validators in **`pr-remote`** mode must **not** Read/Grep workspace paths for files in `FILES:`. Inspect via `git show <PR_HEAD_REF>:<path>` when `PR_HEAD_REF` is set, otherwise use only the provided diff hunks. **`local-aligned`** uses normal workspace inspection.
 
@@ -92,7 +92,7 @@ On success for remote branch diff, set **branch-remote scope**. The working tree
 Produce:
 
 ```
-echo "BASE:$BASE" && echo "FILES:" && git diff --name-only $BASE <branch-ref> && echo "DIFF:" && git diff -U10 $BASE <branch-ref> && echo "UNTRACKED:" && git ls-files --others --exclude-standard
+echo "BASE:$BASE" && echo "FILES:" && git diff --name-only --no-renames $BASE <branch-ref> && echo "DIFF:" && git diff -U10 $BASE <branch-ref> && echo "UNTRACKED:" && git ls-files --others --exclude-standard
 ```
 
 **If no argument (standalone on current branch):**
@@ -104,7 +104,7 @@ If no base can be resolved, **stop**. Do not fall back to `git diff HEAD` — a 
 On success, produce the diff:
 
 ```
-echo "BASE:$BASE" && echo "FILES:" && git diff --name-only $BASE && echo "DIFF:" && git diff -U10 $BASE && echo "UNTRACKED:" && git ls-files --others --exclude-standard
+echo "BASE:$BASE" && echo "FILES:" && git diff --name-only --no-renames $BASE && echo "DIFF:" && git diff -U10 $BASE && echo "UNTRACKED:" && git ls-files --others --exclude-standard
 ```
 
 Using `git diff $BASE` (without `..HEAD`) diffs the merge-base against the working tree, which includes committed, staged, and unstaged changes together.
@@ -129,4 +129,4 @@ else
 fi
 ```
 
-Remote scope always passes both endpoint flags, even when a best-effort fetch left one value empty; the helper then fails closed instead of comparing the fetched base to the unrelated local worktree. Load the JSON result. `exec_lines: null`, any `uncounted_files > 0`, or helper failure disqualifies the lite path. `signals` are path heuristics, not selection decisions. Stage 3 still judges content-based risk such as auth, payments, mutation, external I/O, concurrency, and process execution. Use `test_files_changed`, `agent_surface`, and `has_learnings_corpus` as inputs to the generic reviewer gates, not as automatic spawn decisions.
+Remote scope always passes both endpoint flags, even when a best-effort fetch left one value empty; the helper then fails closed instead of comparing the fetched base to the unrelated local worktree. Load the JSON result. Its `scope_digest` is the canonical remote-scope digest over the verified diff endpoints and sorted changed-path inventory. `exec_lines: null`, any `uncounted_files > 0`, or helper failure disqualifies the lite path. `signals` are path heuristics, not selection decisions. Stage 3 still judges content-based risk such as auth, payments, mutation, external I/O, concurrency, and process execution. Use `test_files_changed`, `agent_surface`, and `has_learnings_corpus` as inputs to the generic reviewer gates, not as automatic spawn decisions.

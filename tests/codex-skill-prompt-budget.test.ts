@@ -47,6 +47,7 @@ const AGENT_PLUGINS_SCHEMA_PREFIX = "https://agent-plugins.org/schemas/"
  * not a nice-to-have — see docs/solutions/skill-design/size-driven-skill-restructure.md.
  */
 const OVER_BUDGET = new Set([
+  "ce-doc-review",
   "ce-code-review-loop",
   "ce-debug",
   "ce-doc-review-loop",

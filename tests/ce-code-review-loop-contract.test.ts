@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "fs/promises"
-import { mkdtempSync } from "fs"
+import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, symlink, writeFile } from "fs/promises"
+import { lstatSync, mkdtempSync, readFileSync, readlinkSync } from "fs"
 import os from "os"
 import path from "path"
 
@@ -14,6 +14,7 @@ const protocolPath = path.join(process.cwd(), "skills/ce-code-review-loop/refere
 const helperPath = path.join(process.cwd(), "skills/ce-code-review-loop/scripts/loop-state.mjs")
 const fileTempRoot = mkdtempSync(path.join(os.tmpdir(), "ce-review-loop-contract-"))
 const neutralGitConfig = path.join(fileTempRoot, "neutral-gitconfig")
+const manifestHelperPath = path.join(process.cwd(), "skills/ce-code-review/scripts/cross-model-review-manifest.mjs")
 const tempRoots: string[] = [fileTempRoot]
 
 type RepoFixture = {
@@ -158,12 +159,77 @@ function finding(id: number, overrides: Record<string, any> = {}) {
   }
 }
 
+function canonical(value: any): any {
+  if (Array.isArray(value)) return value.map(canonical)
+  if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().map((key) => [key, canonical(value[key])]))
+  return value
+}
+
+function loopDigest(fixture: RepoFixture): string {
+  const syncGit = (...args: string[]) => {
+    const result = Bun.spawnSync(["git", ...args], { cwd: fixture.repo, stdout: "pipe", stderr: "pipe" })
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString())
+    return result.stdout.toString().trim()
+  }
+  const tracked = syncGit("ls-files", "-z").split("\0").filter(Boolean).sort()
+  const changed = syncGit("diff", "--name-only", "--no-renames", "-z", fixture.baseSha).split("\0").filter(Boolean).sort()
+  const records = tracked.map((file) => {
+    const entry = syncGit("ls-files", "--stage", "--", file)
+    const mode = entry.split(" ")[0]
+    if (mode === "160000") {
+      const oid = entry.split(" ")[1]
+      return { path: file, mode, kind: "gitlink", sha256: new Bun.CryptoHasher("sha256").update(oid).digest("hex"), object_id: oid }
+    }
+    const info = lstatSync(path.join(fixture.repo, file))
+    if (info.isSymbolicLink()) {
+      const target = readlinkSync(path.join(fixture.repo, file))
+      return { path: file, mode: "120000", kind: "symlink", sha256: new Bun.CryptoHasher("sha256").update(target).digest("hex"), link_target: target }
+    }
+    const bytes = readFileSync(path.join(fixture.repo, file))
+    return { path: file, mode: (info.mode & 0o111) !== 0 ? "100755" : "100644", kind: "file", sha256: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") }
+  })
+  const byPath = new Map(records.map((entry) => [entry.path, entry]))
+  const changedFiles = changed.map((file) => byPath.get(file) ?? { path: file, mode: "000000", kind: "deleted", sha256: new Bun.CryptoHasher("sha256").update(new Uint8Array()).digest("hex") })
+  return new Bun.CryptoHasher("sha256").update(JSON.stringify(canonical({ base_sha: fixture.baseSha, head_sha: fixture.headSha, branch: "main", tracked_files: records, changed_files: changedFiles }))).digest("hex")
+}
+
+function loopCrossModel(status = "not_started", fixture?: RepoFixture) {
+  if (status === "not_started") return { status, terminal_reason: "not selected" }
+  return {
+    status,
+    terminal_reason: status === "complete" ? null : "hard_timeout",
+    base_sha: fixture?.baseSha ?? "",
+    head_sha: fixture?.headSha ?? "",
+    branch: "main",
+    full_change_digest: fixture ? loopDigest(fixture) : "c".repeat(64),
+    hard_budget_secs: 1200,
+    route: "claude",
+    target: "claude",
+    harness: "claude",
+    host_serving_family: "codex",
+    serving_family: "claude",
+    model_requested: "claude-opus-5",
+    model_actual: "claude-opus-5-20260801",
+    effort_requested: "high",
+    effort_actual: "unverified",
+    receipt_supported: true,
+    independence_verified: true,
+    manifest_accounting: {
+      directly_investigated: ["history.txt"],
+      insufficient_evidence: [],
+    },
+  }
+}
+
 function validReview(fixture: RepoFixture, overrides: Record<string, any> = {}) {
+  const digest = loopDigest(fixture)
   const { review_receipt: receiptOverrides, scope: scopeOverrides, reviewers, ...topLevelOverrides } = overrides
   const receipt = {
     base_sha: fixture.baseSha,
     head_sha: fixture.headSha,
     branch: "main",
+    full_change_digest: digest,
+    cross_model: loopCrossModel("not_started", fixture),
     selected_reviewers: ["correctness-reviewer"],
     required_reviewers: ["correctness-reviewer"],
     completed_reviewers: ["correctness-reviewer"],
@@ -179,7 +245,9 @@ function validReview(fixture: RepoFixture, overrides: Record<string, any> = {}) 
       branch: "main",
       head_sha: fixture.headSha,
       pr_url: null,
+      full_change_digest: digest,
       files_changed: 1,
+      changed_paths: ["history.txt"],
       ...scopeOverrides,
     },
     intent: "Review the current branch against the frozen base.",
@@ -197,7 +265,7 @@ function validReview(fixture: RepoFixture, overrides: Record<string, any> = {}) 
     deployment_notes: [],
     residual_risks: [],
     testing_gaps: [],
-    coverage: {},
+    coverage: { cross_model: loopCrossModel("not_started", fixture) },
     artifact_path: "/tmp/ce-code-review-loop-fixture",
     run_id: "loop-fixture",
     ...topLevelOverrides,
@@ -773,6 +841,20 @@ describe("loop-state helper", () => {
     })
   })
 
+
+  test("rejects a self-consistent forged tracked-change digest", async () => {
+    const fixture = await createRepo()
+    const forged = "f".repeat(64)
+    const review = validReview(fixture, {
+      scope: { full_change_digest: forged },
+      review_receipt: { full_change_digest: forged },
+    })
+    const files = await writeValidationFiles(fixture, review)
+    expect(await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({
+      status: "malformed",
+      reason: "receipt_digest",
+    })
+  })
   test("accepts an ordinary remediation wave with an exact actionable projection", async () => {
     const fixture = await createRepo()
     const actionable = finding(1)
@@ -947,15 +1029,22 @@ describe("loop-state helper", () => {
 
   test("rejects degraded receipts without a required coverage gap", async () => {
     const fixture = await createRepo()
+    const incompletePeer = loopCrossModel("incomplete", fixture)
+    incompletePeer.base_sha = fixture.baseSha
+    incompletePeer.head_sha = fixture.headSha
+    incompletePeer.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
     const files = await writeValidationFiles(fixture, validReview(fixture, {
       status: "degraded",
+      coverage: { cross_model: incompletePeer },
       review_receipt: {
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai"],
-        required_reviewers: ["correctness-reviewer"],
-        completed_reviewers: ["correctness-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
+        completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         failed_reviewers: [{ reviewer: "adversarial-openai", reason: "unavailable", required: false }],
         terminal_status: "degraded",
+        cross_model: incompletePeer,
       },
+      reviewers: ["correctness", "adversarial-openai", "adversarial"],
     }))
 
     for (const command of ["validate-review", "validate-final"]) {
@@ -1042,10 +1131,19 @@ describe("loop-state helper", () => {
     }
 
     const optionalFailure = await createRepo()
+    const optionalPeer = loopCrossModel("incomplete", optionalFailure)
+    optionalPeer.base_sha = optionalFailure.baseSha
+    optionalPeer.head_sha = optionalFailure.headSha
+    optionalPeer.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
     const optionalFailureFiles = await writeValidationFiles(optionalFailure, validReview(optionalFailure, {
+      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      coverage: { cross_model: optionalPeer },
       review_receipt: {
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
+        completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         failed_reviewers: [{ reviewer: "adversarial-openai", reason: "unavailable", required: false }],
+        cross_model: optionalPeer,
       },
     }))
     expect((await helper(optionalFailure.repo, "validate-review", "--repo", optionalFailure.repo, "--expected", optionalFailureFiles.expectedPath, "--review", optionalFailureFiles.reviewPath)).status).toBe("valid")
@@ -1064,13 +1162,73 @@ describe("loop-state helper", () => {
       const files = await writeValidationFiles(fixture, review)
       expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status, field).toBe("malformed")
     }
-    for (const field of ["base", "branch", "head_sha", "pr_url", "files_changed"]) {
+    for (const field of ["base", "branch", "head_sha", "pr_url", "files_changed", "changed_paths"]) {
       const fixture = await createRepo()
       const review = validReview(fixture)
       delete review.scope[field]
       const files = await writeValidationFiles(fixture, review)
       expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status, `scope.${field}`).toBe("malformed")
     }
+  })
+
+  test("rejects missing or out-of-enum cross-model evidence as malformed", async () => {
+    for (const mutation of ["receipt-missing", "coverage-missing", "unknown-status", "not-started-reason"] as const) {
+      const fixture = await createRepo()
+      const review = validReview(fixture)
+      if (mutation === "receipt-missing") delete review.review_receipt.cross_model
+      if (mutation === "coverage-missing") delete review.coverage.cross_model
+      if (mutation === "unknown-status") {
+        review.review_receipt.cross_model.status = "partial"
+        review.coverage.cross_model.status = "partial"
+      }
+      if (mutation === "not-started-reason") {
+        review.review_receipt.cross_model = { status: "not_started" }
+        review.coverage.cross_model = { status: "not_started" }
+      }
+      const files = await writeValidationFiles(fixture, review)
+      expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status, mutation).toBe("malformed")
+    }
+  })
+
+  test("accepts canonical changed paths for a renamed file", async () => {
+    const fixture = await createRepo()
+    fixture.baseSha = fixture.headSha
+    await git(fixture.repo, "mv", "history.txt", "renamed-history.txt")
+    await git(fixture.repo, "commit", "-m", "rename history")
+    fixture.headSha = await git(fixture.repo, "rev-parse", "HEAD")
+    const changedPaths = ["history.txt", "renamed-history.txt"]
+    const review = validReview(fixture, {
+      scope: { files_changed: 2, changed_paths: changedPaths },
+      review_receipt: { changed_paths: changedPaths },
+    })
+    const files = await writeValidationFiles(fixture, review)
+    expect(await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({ status: "valid" })
+  })
+
+  test("accepts a digest produced by the canonical manifest helper for rename and deletion", async () => {
+    const fixture = await createRepo()
+    fixture.baseSha = fixture.headSha
+    await git(fixture.repo, "mv", "history.txt", "renamed-history.txt")
+    await git(fixture.repo, "rm", "active.txt")
+    await git(fixture.repo, "commit", "-m", "rename and delete")
+    fixture.headSha = await git(fixture.repo, "rev-parse", "HEAD")
+    const runRoot = await mkdtemp(path.join(os.tmpdir(), "ce-review-loop-manifest-"))
+    tempRoots.push(runRoot)
+    const input = path.join(runRoot, "input.json")
+    const manifestPath = path.join(runRoot, "manifest.json")
+    const snapshotPath = path.join(runRoot, "snapshot")
+    const diffPath = path.join(runRoot, "review.diff")
+    await writeFile(input, JSON.stringify({ version: 1, intent: "Validate loop digest parity.", base_ref: fixture.baseSha, route: "claude", hard_baseline_secs: 1200, capture_timeout_secs: 30 }))
+    const prepared = await run(["node", manifestHelperPath, "prepare", "--repo", fixture.repo, "--input", input, "--manifest-out", manifestPath, "--snapshot-out", snapshotPath, "--diff-out", diffPath], fixture.repo)
+    expect(prepared.code, prepared.stderr).toBe(0)
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"))
+    const changedPaths = ["active.txt", "history.txt", "renamed-history.txt"]
+    const review = validReview(fixture, {
+      scope: { files_changed: changedPaths.length, changed_paths: changedPaths, full_change_digest: manifest.full_change_digest },
+      review_receipt: { changed_paths: changedPaths, full_change_digest: manifest.full_change_digest },
+    })
+    const files = await writeValidationFiles(fixture, review)
+    expect(await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({ status: "valid" })
   })
 
   test("rejects top-level scope identity that disagrees with the frozen review scope", async () => {
@@ -1105,6 +1263,43 @@ describe("loop-state helper", () => {
       const files = await writeValidationFiles(fixture, validReview(fixture, overrides))
       expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("malformed")
     }
+  })
+
+  test("rejects contradictory cross-model peer roster and accounting", async () => {
+    const fixture = await createRepo()
+    const peer = loopCrossModel("complete")
+    peer.base_sha = fixture.baseSha
+    peer.head_sha = fixture.headSha
+    const unrelated = structuredClone(peer)
+    unrelated.manifest_accounting.directly_investigated = ["unrelated.txt"]
+    for (const crossModel of [
+      { status: "not_started", terminal_reason: "not selected" },
+      unrelated,
+    ]) {
+      const review = validReview(fixture, {
+        reviewers: ["correctness", "adversarial-claude"],
+        coverage: { cross_model: crossModel },
+        review_receipt: {
+          selected_reviewers: ["correctness-reviewer", "adversarial-claude"],
+          required_reviewers: ["correctness-reviewer"],
+          completed_reviewers: ["correctness-reviewer", "adversarial-claude"],
+          failed_reviewers: [],
+          cross_model: crossModel,
+        },
+      })
+      const files = await writeValidationFiles(fixture, review)
+      expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("malformed")
+    }
+  })
+
+  test("rejects a receipt whose changed-path inventory omits the checkout diff", async () => {
+    const fixture = await createRepo()
+    const review = validReview(fixture, { scope: { files_changed: 0, changed_paths: [] } })
+    const files = await writeValidationFiles(fixture, review)
+    expect(await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({
+      status: "malformed",
+      reason: "scope_changed_paths",
+    })
   })
 
   test("rejects suppressed and confidence-ineligible actionable findings", async () => {

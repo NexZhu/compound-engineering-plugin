@@ -118,6 +118,7 @@ POSIX path is behaviorally unchanged:
 Pure stdlib. No third-party dependencies.
 """
 import argparse
+import hashlib
 import glob
 import json
 import os
@@ -1038,33 +1039,54 @@ def kill_tree(root_pid: int, grace: float, job_name=None) -> bool:
 
 # --- the supervisor (runs inside the detached session) -------------------------
 
-def classify_exit(rc: int, result_path, conf: dict):
-    result_size = None
-    if result_path:
+
+def _sidecar_snapshot_path(job_dir: str, source: str) -> str:
+    name = hashlib.sha256(os.path.abspath(source).encode()).hexdigest()
+    return os.path.join(job_dir, f"sidecar-{name}.json")
+
+
+def _publish_sidecar_snapshots(job_dir: str, conf: dict) -> None:
+    try:
+        meta = json.loads(read_owned(os.path.join(job_dir, "meta.json"), META_READ_CAP))
+    except (Unreadable, OSError, ValueError):
+        return
+    for source in meta.get("result_sidecars", []):
         try:
-            st = os.lstat(result_path)
-            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
-                result_size = st.st_size
-        except OSError:
-            pass
-    if result_size is not None and result_size > conf["result_max"]:
-        return "failed", (
-            f"result exceeded byte cap ({result_size} > {conf['result_max']} bytes)"
-        )
+            data = read_owned(source, conf["result_max"])
+            if data:
+                write_atomic(_sidecar_snapshot_path(job_dir, source), data)
+        except (OSError, Unreadable):
+            continue
+
+
+def _publish_result_snapshot(job_dir: str, result_path, conf: dict) -> bool:
+    if not result_path:
+        return False
+    try:
+        data = read_owned(result_path, conf["result_max"])
+        if not data:
+            return False
+        write_atomic(os.path.join(job_dir, "result.json"), data)
+        return True
+    except (OSError, Unreadable):
+        return False
+
+def classify_exit(rc: int, result_path, conf: dict, job_dir=None):
+    result_ready = _publish_result_snapshot(job_dir, result_path, conf) if job_dir is not None else False
+    if job_dir is not None:
+        _publish_sidecar_snapshots(job_dir, conf)
     if rc == 0:
-        if result_path is None or result_size is not None:
+        if result_path is None or result_ready:
             return "done", "worker exited 0"
         return "failed", "worker exited 0 without publishing a non-empty result"
     if rc < 0:
-        if result_size is not None:
+        if result_ready:
             return "done", f"worker killed by signal {-rc} after publishing its result"
-        return "died-without-result", (
-            f"worker killed by signal {-rc} with no result evidence"
-        )
+        return "died-without-result", f"worker killed by signal {-rc} with no result evidence"
     return "failed", f"worker exited {rc}"
 
 
-def classify_exit_with_pending_reap(rc: int, result_path, conf: dict, reap_pending: bool):
+def classify_exit_with_pending_reap(rc: int, result_path, conf: dict, reap_pending: bool, job_dir=None):
     """Classify a worker that already exited, optionally under a pending reap.
 
     When reap is pending (Windows `.reap` or POSIX SIGTERM flag) and the worker
@@ -1073,7 +1095,7 @@ def classify_exit_with_pending_reap(rc: int, result_path, conf: dict, reap_pendi
     successfully (done + result), keep that: a late reap must not rewrite a
     finished peer run.
     """
-    state, reason = classify_exit(rc, result_path, conf)
+    state, reason = classify_exit(rc, result_path, conf, job_dir)
     if reap_pending and state != "done":
         return "timeout", "reaped on request before completion"
     return state, reason
@@ -1558,7 +1580,7 @@ def supervise(job_dir: str, argv, result_path, conf: dict, ack_fd: int) -> None:
         rc = proc.poll()
         if rc is not None:
             state, reason = classify_exit_with_pending_reap(
-                rc, result_path, conf, _reap_requested(flag, job_dir),
+                rc, result_path, conf, _reap_requested(flag, job_dir), job_dir,
             )
             break
         if _reap_requested(flag, job_dir):
@@ -1601,6 +1623,7 @@ def supervise(job_dir: str, argv, result_path, conf: dict, ack_fd: int) -> None:
     else:
         _killpg_quiet(proc.pid, signal.SIGTERM)
         _killpg_quiet(proc.pid, signal.SIGKILL)
+    _publish_sidecar_snapshots(job_dir, conf)
     write_terminal(job_dir, state, reason)
 
 
@@ -1902,6 +1925,8 @@ def cmd_start(args, worker_argv) -> int:
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "worker_argv": argv,
         "result_path": result_path,
+        "result_sidecars": [os.path.abspath(value) for value in args.result_sidecar],
+        "attest_result_job_id": args.attest_result_job_id,
         "sweep_enabled": not args.no_sweep,
         "supervision": conf,
     }
@@ -1987,17 +2012,36 @@ def _emit_bytes(data: bytes) -> None:
         sys.stdout.write(data.decode("utf-8", "replace"))
 
 
+def _attest_job_result(data: bytes, job_id: str) -> bytes:
+    try:
+        value = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise Unreadable("job result must be one JSON object for attested collection")
+    if not isinstance(value, dict) or value.get("producer_job_id") != job_id:
+        raise Unreadable("job result producer_job_id does not match the persisted job")
+    return data
+
+
 def cmd_result(args) -> int:
     if not getattr(args, "path", None) and not args.job:
         sys.stderr.write("peer-job-runner: result needs a job id or --path FILE\n")
         return 2
     if getattr(args, "path", None):
-        # Verified read of an arbitrary artifact: same fd-ownership check and
-        # bounded read as job results. Exists because fold-in filenames can embed
-        # values unknown at start time (so no --result-path was declared), yet the
-        # consumer must never read a predictable /tmp path unchecked.
+        if not args.job:
+            sys.stderr.write("peer-job-runner: result --path requires the owning job id\n")
+            return 2
+        job_dir = resolve_job_dir(args.job, args.skill)
+        if job_state(job_dir) == "running":
+            sys.stderr.write("peer-job-runner: running\n")
+            return 2
         try:
-            data = read_owned(os.path.abspath(args.path), cfg()["result_max"])
+            meta = json.loads(read_owned(os.path.join(job_dir, "meta.json"), META_READ_CAP))
+            requested = os.path.abspath(args.path)
+            if requested not in meta.get("result_sidecars", []):
+                raise Unreadable("requested path is not a configured job sidecar")
+            data = read_owned(_sidecar_snapshot_path(job_dir, requested), cfg()["result_max"])
+            if meta.get("attest_result_job_id"):
+                data = _attest_job_result(data, os.path.basename(job_dir))
         except Unreadable as exc:
             sys.stderr.write(f"peer-job-runner: unreadable: {exc}\n")
             return 4
@@ -2009,9 +2053,7 @@ def cmd_result(args) -> int:
     job_dir = resolve_job_dir(args.job, args.skill)
     state = job_state(job_dir)
     if state == "unreadable":
-        sys.stderr.write(
-            f"peer-job-runner: job state unreadable (ownership or corruption): {job_dir}\n"
-        )
+        sys.stderr.write(f"peer-job-runner: job state unreadable (ownership or corruption): {job_dir}\n")
         return 4
     if state == "running":
         sys.stderr.write("peer-job-runner: running\n")
@@ -2022,18 +2064,9 @@ def cmd_result(args) -> int:
     conf = cfg()
     try:
         meta = json.loads(read_owned(os.path.join(job_dir, "meta.json"), META_READ_CAP))
-    except Unreadable as exc:
-        sys.stderr.write(f"peer-job-runner: unreadable: {exc}\n")
-        return 4
-    except (OSError, ValueError) as exc:
-        sys.stderr.write(f"peer-job-runner: cannot read job metadata: {exc}\n")
-        return 4
-    result_path = meta.get("result_path") if isinstance(meta, dict) else None
-    if not result_path:
-        sys.stderr.write("peer-job-runner: job declared no result path; nothing to emit\n")
-        return 0
-    try:
-        data = read_owned(result_path, conf["result_max"])
+        data = read_owned(os.path.join(job_dir, "result.json"), conf["result_max"])
+        if meta.get("attest_result_job_id"):
+            data = _attest_job_result(data, os.path.basename(job_dir))
     except Unreadable as exc:
         sys.stderr.write(f"peer-job-runner: unreadable: {exc}\n")
         return 4
@@ -2120,19 +2153,9 @@ def cmd_reap(args) -> int:
         result_path = meta.get("result_path") if isinstance(meta, dict) else None
     except (Unreadable, OSError, ValueError):
         result_path = None
-    result_size = None
-    if result_path:
-        try:
-            st = os.lstat(result_path)
-            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
-                result_size = st.st_size
-        except OSError:
-            pass
-    if result_size is not None and result_size > conf["result_max"]:
-        word, reason = "failed", (
-            f"result exceeded byte cap ({result_size} > {conf['result_max']} bytes)"
-        )
-    elif result_size is not None:
+    result_ready = _publish_result_snapshot(job_dir, result_path, conf)
+    _publish_sidecar_snapshots(job_dir, conf)
+    if result_ready:
         word, reason = "done", "worker published its result before reap (supervisor was gone)"
     elif worker_leader_alive:
         word, reason = "timeout", (
@@ -2171,6 +2194,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument(
         "--result-path", default=None, dest="result_path",
         help="worker's expected result file; done then requires it non-empty",
+    )
+    p_start.add_argument(
+        "--attest-result-job-id", action="store_true", dest="attest_result_job_id",
+        help="require collected JSON to carry this runner-minted producer_job_id",
+    )
+    p_start.add_argument(
+        "--result-sidecar", action="append", default=[], dest="result_sidecar",
+        help="optional job-bound sidecar path sealed at terminal publication",
     )
     p_start.add_argument(
         "--no-sweep", action="store_true",
