@@ -2,7 +2,7 @@
 
 import { execFileSync } from "node:child_process"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -49,6 +49,7 @@ function git(repo, args, { allowFailure = false } = {}) {
 
 function gitBytes(repo, args) {
   return execFileSync("git", ["-C", repo, ...args], {
+    maxBuffer: 64 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   })
 }
@@ -69,6 +70,22 @@ function gitPaths(repo) {
   return [...new Set(`${changed}${untracked}`.split("\0").filter(Boolean))].sort()
 }
 
+function digestFile(absolute) {
+  const hash = createHash("sha256")
+  const buffer = Buffer.allocUnsafe(1024 * 1024)
+  const fd = openSync(absolute, "r")
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null)
+      if (bytesRead === 0) break
+      hash.update(buffer.subarray(0, bytesRead))
+    }
+  } finally {
+    closeSync(fd)
+  }
+  return hash.digest("hex")
+}
+
 function fileRecord(absolute, path) {
   const info = lstatSync(absolute)
   if (!info.isFile() && !info.isSymbolicLink()) throw new Error(`unsupported path: ${path}`)
@@ -78,7 +95,7 @@ function fileRecord(absolute, path) {
     kind: info.isSymbolicLink() ? "symlink" : "file",
     mode: info.mode & 0o777,
     size: info.isSymbolicLink() ? linkTarget.length : info.size,
-    sha256: digest(info.isSymbolicLink() ? linkTarget : readFileSync(absolute)),
+    sha256: info.isSymbolicLink() ? digest(linkTarget) : digestFile(absolute),
   }
 }
 

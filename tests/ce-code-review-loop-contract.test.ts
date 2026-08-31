@@ -894,6 +894,24 @@ describe("loop-state helper", () => {
     expect(await helper(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)).toMatchObject({ status: "restored", clean: true })
   })
 
+  test("wave snapshots hash large ignored files without whole-file reads", async () => {
+    const fixture = await createRepo()
+    await writeFile(path.join(fixture.repo, ".gitignore"), "large-cache.bin\n")
+    await git(fixture.repo, "add", ".gitignore")
+    await git(fixture.repo, "commit", "-m", "ignore large cache")
+    const largePath = path.join(fixture.repo, "large-cache.bin")
+    await writeFile(largePath, Buffer.alloc(2 * 1024 * 1024, 0x61))
+    const snapshotPath = path.join(fileTempRoot, `wave-${crypto.randomUUID()}.json`)
+    expect(await helper(
+      fixture.repo,
+      "wave-snapshot",
+      "--repo", fixture.repo,
+      "--base", fixture.baseSha,
+      "--snapshot", snapshotPath,
+    )).toMatchObject({ status: "captured", ignored_paths: ["large-cache.bin"] })
+    expect(await helper(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)).toMatchObject({ status: "restored" })
+  })
+
   test("wave snapshots reject changed or pre-existing artifacts", async () => {
     const fixture = await createRepo()
     const preExisting = path.join(fixture.repo, "pre-existing.tmp")
