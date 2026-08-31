@@ -1,5 +1,5 @@
 import { readFile } from "fs/promises"
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs"
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs"
 import { spawnSync } from "child_process"
 import { tmpdir } from "os"
 import path from "path"
@@ -204,14 +204,26 @@ describe("ce-doc-review-loop contract", () => {
       'fingerprint --path "<path>"',
       "init-run",
       'resolve-target --product "<product>"',
+      'validate-wave --product "<product>"',
       'commit --product "<product>"',
     ]) expect(mechanics).toContain(operation)
     expect(mechanics).toContain("expected-realpath")
     expect(mechanics).toContain("expected-dev")
     expect(mechanics).toContain("expected-ino")
     expect(mechanics).toContain("concurrent_change")
+    expect(mechanics).toContain("validated-fingerprint")
+    expect(mechanics).toContain("expected-realpath")
+    expect(mechanics).toContain("expected-dev")
+    expect(mechanics).toContain("expected-ino")
+    expect(mechanics).toContain("one labeled `validate-wave` helper invocation")
+    expect(mechanics).toContain("never through parallel or batched tool calls")
+    expect(mechanics).toContain("validation anomaly")
+    expect(mechanics).toContain("Do not retry the canonical review")
     expect(mechanics).toContain("never adopt an existing run directory")
     expect(mechanics).not.toMatch(/shasum|sha256sum|readlink -f|mktemp|mv -f/)
+    expect(mechanics).toContain("The first remediation commit uses the successful `validate-wave` product identity")
+    expect(mechanics).toContain("After every successful loop-owned commit, run `resolve-target`")
+    expect(mechanics).toContain("never reuse a pre-remediation result fingerprint, a pre-commit product identity after commit")
 
     for (const fence of mechanics.matchAll(/```bash\n([\s\S]*?)```/g)) {
       expect(fence[1]).not.toMatch(/(?:^|\s)(?:cat|mv|shasum|sha256sum|mktemp)(?:\s|$)/)
@@ -239,7 +251,12 @@ describe("ce-doc-review-loop contract", () => {
 
     expect(pass1).toContain("**Integrity failure**")
     expect(pass1).toContain("**Coverage gap**")
-    expect(pass1).toMatch(/Integrity failure[\s\S]{0,700}never touch the product path/)
+    expect(pass1).toContain("`validation_anomaly`")
+    expect(pass1).toContain("A mismatch result is always `validation_anomaly`")
+    expect(pass1).toContain("When the same failed equality is reproduced")
+    expect(pass1).toContain("cannot commit or discard the canonical findings")
+    expect(pass1).toContain("A passing recheck replaces the anomalous result")
+    expect(pass1).toMatch(/Integrity failure[\s\S]{0,1100}never touch the product path/)
     expect(pass1).toContain("An optional cross-model peer failure is neither")
     expect(pass1).toMatch(/Coverage gap[^\n]*structurally valid `degraded` receipt/i)
     expect(pass1).toMatch(/at least one reviewer completed[^\n]*required reviewer/i)
@@ -281,6 +298,9 @@ describe("ce-doc-review-loop contract", () => {
       for (const literal of [
         "scripts/loop-state.mjs",
         "fingerprint --path",
+        "validate-wave --product",
+        "validation_anomaly",
+        "validated-fingerprint",
         "init-run",
         "resolve-target --product",
         "expected-fingerprint",
@@ -304,6 +324,8 @@ describe("ce-doc-review-loop contract", () => {
 
       const fingerprint = helperResult(["fingerprint", "--path", doc])
       expect(fingerprint.process.status).toBe(0)
+      expect(fingerprint.body.path).toBe(doc)
+      expect(fingerprint.body.realpath).toBe(realpathSync(doc))
       expect(fingerprint.body.sha256).toMatch(/^[0-9a-f]{64}$/)
 
       const init = helperResult(["init-run"], {
@@ -324,6 +346,250 @@ describe("ce-doc-review-loop contract", () => {
       })
       expect(second.body.run_id).not.toBe(init.body.run_id)
       expect(second.body.run_dir).not.toBe(init.body.run_dir)
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper validates product and snapshot fingerprints as labeled identities", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-validate-wave-"))
+    try {
+      const target = path.join(work, "target.md")
+      const product = path.join(work, "product.md")
+      const snapshot = path.join(work, "wave.md")
+      writeFileSync(target, "before\n")
+      symlinkSync("target.md", product)
+      writeFileSync(snapshot, "after\n")
+
+      const productFingerprint = String(helperResult(["fingerprint", "--path", product]).body.sha256)
+      const snapshotFingerprint = String(helperResult(["fingerprint", "--path", snapshot]).body.sha256)
+      const resolvedProduct = helperResult(["resolve-target", "--product", product]).body
+      const args = [
+        "validate-wave",
+        "--product", product,
+        "--snapshot", snapshot,
+        "--expected-product-fingerprint", productFingerprint,
+        "--expected-realpath", String(resolvedProduct.realpath),
+        "--expected-dev", String(resolvedProduct.dev),
+        "--expected-ino", String(resolvedProduct.ino),
+        "--receipt-reviewed-fingerprint", productFingerprint,
+        "--receipt-result-fingerprint", snapshotFingerprint,
+      ]
+      const validated = helperResult(args)
+      expect(validated.process.status).toBe(0)
+      expect(validated.body.status).toBe("ok")
+      expect(validated.body.checks).toEqual({
+        product_unchanged: true,
+        reviewed_matches_product: true,
+        result_matches_snapshot: true,
+      })
+      expect(validated.body.product).toMatchObject({
+        path: product,
+        realpath: realpathSync(target),
+        sha256: productFingerprint,
+      })
+      expect(validated.body.snapshot).toMatchObject({
+        path: snapshot,
+        realpath: realpathSync(snapshot),
+        sha256: snapshotFingerprint,
+      })
+      expect((validated.body.product as Record<string, unknown>).dev).toBeDefined()
+      expect((validated.body.product as Record<string, unknown>).ino).toBeDefined()
+
+      const reordered = helperResult([
+        "validate-wave",
+        "--receipt-result-fingerprint", snapshotFingerprint,
+        "--snapshot", snapshot,
+        "--expected-ino", String(resolvedProduct.ino),
+        "--receipt-reviewed-fingerprint", productFingerprint,
+        "--expected-realpath", String(resolvedProduct.realpath),
+        "--product", product,
+        "--expected-dev", String(resolvedProduct.dev),
+        "--expected-product-fingerprint", productFingerprint,
+      ])
+      expect(reordered.process.status).toBe(0)
+      expect(reordered.body).toEqual(validated.body)
+
+      for (const prefixedOptions of [
+        ["--expected-product-fingerprint"],
+        ["--receipt-reviewed-fingerprint"],
+        ["--receipt-result-fingerprint"],
+        ["--expected-product-fingerprint", "--receipt-reviewed-fingerprint", "--receipt-result-fingerprint"],
+      ]) {
+        const prefixedArgs = [...args]
+        for (const option of prefixedOptions) {
+          const index = prefixedArgs.indexOf(option)
+          prefixedArgs[index + 1] = `sha256:${prefixedArgs[index + 1]}`
+        }
+        const prefixed = helperResult(prefixedArgs)
+        expect(prefixed.process.status).toBe(0)
+        expect(prefixed.body.status).toBe("ok")
+        expect((prefixed.body.expected_product as Record<string, unknown>).sha256).toBe(productFingerprint)
+        expect((prefixed.body.receipt as Record<string, unknown>).reviewed_fingerprint).toBe(productFingerprint)
+        expect((prefixed.body.receipt as Record<string, unknown>).result_fingerprint).toBe(snapshotFingerprint)
+      }
+
+      const transposed = helperResult([
+        "validate-wave",
+        "--product", product,
+        "--snapshot", snapshot,
+        "--expected-product-fingerprint", productFingerprint,
+        "--expected-realpath", String(resolvedProduct.realpath),
+        "--expected-dev", String(resolvedProduct.dev),
+        "--expected-ino", String(resolvedProduct.ino),
+        "--receipt-reviewed-fingerprint", snapshotFingerprint,
+        "--receipt-result-fingerprint", productFingerprint,
+      ])
+      expect(transposed.process.status).toBe(1)
+      expect(transposed.body.status).toBe("validation_anomaly")
+      expect(transposed.body.suspected_status).toBe("integrity_failure")
+      expect(transposed.body.failed_checks).toEqual(["reviewed_matches_product", "result_matches_snapshot"])
+
+      writeFileSync(snapshot, "before\n")
+      const identicalFingerprint = String(helperResult(["fingerprint", "--path", snapshot]).body.sha256)
+      const identical = helperResult([
+        "validate-wave",
+        "--product", product,
+        "--snapshot", snapshot,
+        "--expected-product-fingerprint", productFingerprint,
+        "--expected-realpath", String(resolvedProduct.realpath),
+        "--expected-dev", String(resolvedProduct.dev),
+        "--expected-ino", String(resolvedProduct.ino),
+        "--receipt-reviewed-fingerprint", productFingerprint,
+        "--receipt-result-fingerprint", identicalFingerprint,
+      ])
+      expect(identical.process.status).toBe(0)
+      expect(identical.body.status).toBe("ok")
+      expect((identical.body.product as Record<string, unknown>).path).toBe(product)
+      expect((identical.body.snapshot as Record<string, unknown>).path).toBe(snapshot)
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper distinguishes receipt mismatch from concurrent product change", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-validate-failure-"))
+    try {
+      const product = path.join(work, "product.md")
+      const snapshot = path.join(work, "wave.md")
+      writeFileSync(product, "before\n")
+      writeFileSync(snapshot, "after\n")
+      const productFingerprint = String(helperResult(["fingerprint", "--path", product]).body.sha256)
+      const snapshotFingerprint = String(helperResult(["fingerprint", "--path", snapshot]).body.sha256)
+      const resolvedProduct = helperResult(["resolve-target", "--product", product]).body
+
+      const receiptMismatch = helperResult([
+        "validate-wave",
+        "--product", product,
+        "--snapshot", snapshot,
+        "--expected-product-fingerprint", productFingerprint,
+        "--expected-realpath", String(resolvedProduct.realpath),
+        "--expected-dev", String(resolvedProduct.dev),
+        "--expected-ino", String(resolvedProduct.ino),
+        "--receipt-reviewed-fingerprint", productFingerprint,
+        "--receipt-result-fingerprint", productFingerprint,
+      ])
+      expect(receiptMismatch.process.status).toBe(1)
+      expect(receiptMismatch.body.status).toBe("validation_anomaly")
+      expect(receiptMismatch.body.suspected_status).toBe("integrity_failure")
+      expect(receiptMismatch.body.failed_checks).toEqual(["result_matches_snapshot"])
+      expect((receiptMismatch.body.snapshot as Record<string, unknown>).sha256).toBe(snapshotFingerprint)
+
+      writeFileSync(product, "concurrent\n")
+      const concurrent = helperResult([
+        "validate-wave",
+        "--product", product,
+        "--snapshot", snapshot,
+        "--expected-product-fingerprint", productFingerprint,
+        "--expected-realpath", String(resolvedProduct.realpath),
+        "--expected-dev", String(resolvedProduct.dev),
+        "--expected-ino", String(resolvedProduct.ino),
+        "--receipt-reviewed-fingerprint", productFingerprint,
+        "--receipt-result-fingerprint", snapshotFingerprint,
+      ])
+      expect(concurrent.process.status).toBe(1)
+      expect(concurrent.body.status).toBe("validation_anomaly")
+      expect(concurrent.body.suspected_status).toBe("concurrent_change")
+      expect(concurrent.body.failed_checks).toContain("product_unchanged")
+      expect(readFileSync(product, "utf8")).toBe("concurrent\n")
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper detects product retargeting even when bytes are unchanged", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-validate-identity-"))
+    try {
+      const targetA = path.join(work, "target-a.md")
+      const targetB = path.join(work, "target-b.md")
+      const product = path.join(work, "product.md")
+      const snapshot = path.join(work, "snapshot.md")
+      writeFileSync(targetA, "same\n")
+      writeFileSync(targetB, "same\n")
+      writeFileSync(snapshot, "result\n")
+      symlinkSync("target-a.md", product)
+      const frozen = helperResult(["resolve-target", "--product", product]).body
+      const snapshotFingerprint = String(helperResult(["fingerprint", "--path", snapshot]).body.sha256)
+      rmSync(product)
+      symlinkSync("target-b.md", product)
+
+      const validated = helperResult([
+        "validate-wave",
+        "--product", product,
+        "--snapshot", snapshot,
+        "--expected-product-fingerprint", String(frozen.sha256),
+        "--expected-realpath", String(frozen.realpath),
+        "--expected-dev", String(frozen.dev),
+        "--expected-ino", String(frozen.ino),
+        "--receipt-reviewed-fingerprint", String(frozen.sha256),
+        "--receipt-result-fingerprint", snapshotFingerprint,
+      ])
+      expect(validated.process.status).toBe(1)
+      expect(validated.body.status).toBe("validation_anomaly")
+      expect(validated.body.suspected_status).toBe("concurrent_change")
+      expect(validated.body.failed_checks).toContain("product_unchanged")
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper returns validation anomalies when wave files disappear", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-validate-missing-"))
+    try {
+      const product = path.join(work, "product.md")
+      const snapshot = path.join(work, "snapshot.md")
+      writeFileSync(product, "product\n")
+      writeFileSync(snapshot, "snapshot\n")
+      let frozen = helperResult(["resolve-target", "--product", product]).body
+      const snapshotFingerprint = String(helperResult(["fingerprint", "--path", snapshot]).body.sha256)
+      const validate = () => helperResult([
+        "validate-wave",
+        "--product", product,
+        "--snapshot", snapshot,
+        "--expected-product-fingerprint", String(frozen.sha256),
+        "--expected-realpath", String(frozen.realpath),
+        "--expected-dev", String(frozen.dev),
+        "--expected-ino", String(frozen.ino),
+        "--receipt-reviewed-fingerprint", String(frozen.sha256),
+        "--receipt-result-fingerprint", snapshotFingerprint,
+      ])
+      rmSync(product)
+      const missingProduct = validate()
+      expect(missingProduct.process.status).toBe(1)
+      expect(missingProduct.body.status).toBe("validation_anomaly")
+      expect(missingProduct.body.suspected_status).toBe("concurrent_change")
+      expect(missingProduct.body.failed_checks).toContain("product_unchanged")
+      expect((missingProduct.body.product as Record<string, unknown>).error).toBeDefined()
+
+      writeFileSync(product, "product\n")
+      frozen = helperResult(["resolve-target", "--product", product]).body
+      rmSync(snapshot)
+      const missingSnapshot = validate()
+      expect(missingSnapshot.process.status).toBe(1)
+      expect(missingSnapshot.body.status).toBe("validation_anomaly")
+      expect(missingSnapshot.body.suspected_status).toBe("integrity_failure")
+      expect(missingSnapshot.body.failed_checks).toContain("result_matches_snapshot")
+      expect((missingSnapshot.body.snapshot as Record<string, unknown>).error).toBeDefined()
     } finally {
       rmSync(work, { recursive: true, force: true })
     }
@@ -367,16 +633,119 @@ describe("ce-doc-review-loop contract", () => {
         "commit",
         "--product", product,
         "--validated", validated,
-        "--expected-fingerprint", String(resolved.sha256),
+        "--expected-fingerprint", `sha256:${String(resolved.sha256)}`,
         "--expected-realpath", String(resolved.realpath),
         "--expected-dev", String(resolved.dev),
         "--expected-ino", String(resolved.ino),
+        "--validated-fingerprint", `sha256:${String(helperResult(["fingerprint", "--path", validated]).body.sha256)}`,
       ])
       expect(committed.process.status).toBe(0)
       expect(committed.body.status).toBe("committed")
       expect(lstatSync(product).isSymbolicLink()).toBe(true)
       expect(readFileSync(target, "utf8")).toContain("after")
       expect(statSync(target).mode & 0o777).toBe(0o640)
+      expect(readdirSync(work).filter((file) => file.startsWith(".ce-doc-review-loop-commit-"))).toEqual([])
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper rejects non-regular files without blocking", () => {
+    if (process.platform === "win32") return
+    const work = mkdtempSync(path.join(tmpdir(), "loop-non-regular-"))
+    try {
+      const fifo = path.join(work, "input.fifo")
+      const mkfifo = spawnSync("mkfifo", [fifo], { encoding: "utf8", timeout: 2_000 })
+      expect(mkfifo.status).toBe(0)
+      const fingerprint = runHelper(["fingerprint", "--path", fifo])
+      expect(fingerprint.status).toBe(1)
+      expect(fingerprint.signal).toBeNull()
+      expect(JSON.parse(fingerprint.stdout).status).toBe("error")
+      expect(JSON.parse(fingerprint.stdout).message).toContain("not a regular file")
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper commits a remediated snapshot after its own labeled validation", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-remediation-"))
+    try {
+      const product = path.join(work, "product.md")
+      const snapshot = path.join(work, "snapshot.md")
+      writeFileSync(product, "canonical-result\n")
+      writeFileSync(snapshot, "canonical-result\n")
+      const frozen = helperResult(["resolve-target", "--product", product]).body
+      const canonicalFingerprint = String(frozen.sha256)
+
+      writeFileSync(snapshot, "remediated-result\n")
+      const remediated = helperResult(["fingerprint", "--path", snapshot]).body
+      const committed = helperResult([
+        "commit", "--product", product, "--validated", snapshot,
+        "--expected-fingerprint", canonicalFingerprint,
+        "--expected-realpath", String(frozen.realpath),
+        "--expected-dev", String(frozen.dev),
+        "--expected-ino", String(frozen.ino),
+        "--validated-fingerprint", String(remediated.sha256),
+      ])
+      expect(committed.process.status).toBe(0)
+      expect(committed.body.status).toBe("committed")
+      expect(readFileSync(product, "utf8")).toBe("remediated-result\n")
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper refreshes product identity between remediation commits", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-remediation-chain-"))
+    try {
+      const product = path.join(work, "product.md")
+      const snapshot = path.join(work, "snapshot.md")
+      writeFileSync(product, "start\n")
+
+      let expected = helperResult(["resolve-target", "--product", product]).body
+      for (const body of ["first\n", "second\n"]) {
+        writeFileSync(snapshot, body)
+        const staged = helperResult(["fingerprint", "--path", snapshot]).body
+        const committed = helperResult([
+          "commit", "--product", product, "--validated", snapshot,
+          "--expected-fingerprint", String(expected.sha256),
+          "--expected-realpath", String(expected.realpath),
+          "--expected-dev", String(expected.dev),
+          "--expected-ino", String(expected.ino),
+          "--validated-fingerprint", String(staged.sha256),
+        ])
+        expect(committed.process.status).toBe(0)
+        expected = helperResult(["resolve-target", "--product", product]).body
+      }
+      expect(readFileSync(product, "utf8")).toBe("second\n")
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper rejects validated bytes changed after wave validation", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-validated-race-"))
+    try {
+      const product = path.join(work, "product.md")
+      const validated = path.join(work, "validated.md")
+      writeFileSync(product, "before\n")
+      writeFileSync(validated, "validated\n")
+      const resolved = helperResult(["resolve-target", "--product", product]).body
+      const validatedFingerprint = String(helperResult(["fingerprint", "--path", validated]).body.sha256)
+      writeFileSync(validated, "changed-after-validation\n")
+
+      const committed = helperResult([
+        "commit", "--product", product, "--validated", validated,
+        "--expected-fingerprint", String(resolved.sha256),
+        "--expected-realpath", String(resolved.realpath),
+        "--expected-dev", String(resolved.dev),
+        "--expected-ino", String(resolved.ino),
+        "--validated-fingerprint", validatedFingerprint,
+      ])
+      expect(committed.process.status).toBe(3)
+      expect(committed.body.status).toBe("concurrent_change")
+      expect(committed.body.subject).toBe("validated")
+      expect(readFileSync(product, "utf8")).toBe("before\n")
       expect(readdirSync(work).filter((file) => file.startsWith(".ce-doc-review-loop-commit-"))).toEqual([])
     } finally {
       rmSync(work, { recursive: true, force: true })
@@ -403,6 +772,7 @@ describe("ce-doc-review-loop contract", () => {
         "--expected-realpath", String(first.realpath),
         "--expected-dev", String(first.dev),
         "--expected-ino", String(first.ino),
+        "--validated-fingerprint", String(helperResult(["fingerprint", "--path", validated]).body.sha256),
       ])
       expect(byteRace.process.status).toBe(3)
       expect(byteRace.body.status).toBe("concurrent_change")
@@ -417,10 +787,59 @@ describe("ce-doc-review-loop contract", () => {
         "--expected-realpath", String(second.realpath),
         "--expected-dev", String(second.dev),
         "--expected-ino", String(second.ino),
+        "--validated-fingerprint", String(helperResult(["fingerprint", "--path", validated]).body.sha256),
       ])
       expect(identityRace.process.status).toBe(3)
       expect(identityRace.body.status).toBe("concurrent_change")
       expect(readFileSync(targetB, "utf8")).toBe("before-b\n")
+      expect(readdirSync(work).filter((file) => file.startsWith(".ce-doc-review-loop-commit-"))).toEqual([])
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  })
+
+  test("the helper rejects malformed validation and commit input without mutation", () => {
+    const work = mkdtempSync(path.join(tmpdir(), "loop-malformed-"))
+    try {
+      const product = path.join(work, "product.md")
+      const snapshot = path.join(work, "snapshot.md")
+      const directory = path.join(work, "directory")
+      writeFileSync(product, "before\n")
+      writeFileSync(snapshot, "after\n")
+      spawnSync("node", ["-e", "require('fs').mkdirSync(process.argv[1])", directory])
+      const resolved = helperResult(["resolve-target", "--product", product]).body
+      const valid = [
+        "validate-wave", "--product", product, "--snapshot", snapshot,
+        "--expected-product-fingerprint", String(resolved.sha256),
+        "--expected-realpath", String(resolved.realpath),
+        "--expected-dev", String(resolved.dev), "--expected-ino", String(resolved.ino),
+        "--receipt-reviewed-fingerprint", String(resolved.sha256),
+        "--receipt-result-fingerprint", String(helperResult(["fingerprint", "--path", snapshot]).body.sha256),
+      ]
+      for (const args of [
+        [...valid.slice(0, -2)],
+        [...valid, "--unknown", "value"],
+        [...valid, "--product", product],
+        [...valid.slice(0, -1)],
+        valid.map((value) => value === String(resolved.sha256) ? "sha256:" : value),
+        valid.map((value) => value === String(resolved.sha256) ? String(resolved.sha256).toUpperCase() : value),
+        valid.map((value) => value === snapshot ? directory : value),
+      ]) {
+        const result = helperResult(args)
+        expect(result.process.status).toBe(1)
+        expect(result.body.status).toBe("error")
+      }
+
+      const malformedCommit = helperResult([
+        "commit", "--product", product, "--validated", directory,
+        "--expected-fingerprint", String(resolved.sha256),
+        "--expected-realpath", String(resolved.realpath),
+        "--expected-dev", String(resolved.dev), "--expected-ino", String(resolved.ino),
+        "--validated-fingerprint", String(resolved.sha256),
+      ])
+      expect(malformedCommit.process.status).toBe(1)
+      expect(malformedCommit.body.status).toBe("error")
+      expect(readFileSync(product, "utf8")).toBe("before\n")
       expect(readdirSync(work).filter((file) => file.startsWith(".ce-doc-review-loop-commit-"))).toEqual([])
     } finally {
       rmSync(work, { recursive: true, force: true })

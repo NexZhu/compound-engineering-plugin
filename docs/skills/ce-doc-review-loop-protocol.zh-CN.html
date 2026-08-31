@@ -961,7 +961,7 @@
         </button>
       </div>
       <nav class="toc-nav" id="toc-nav">
-        <a href="#mechanics" class="lvl-2">四个基础原语</a>
+        <a href="#mechanics" class="lvl-2">五个基础原语</a>
         <a href="#wave-0" class="lvl-2">Wave 0：准备覆盖</a>
         <a href="#pass-1" class="lvl-2">Pass 1：独立审查轮次</a>
         <a href="#failure-classes" class="lvl-3">一次轮次失败的两种类别</a>
@@ -997,13 +997,14 @@
 
       <div class="highlight"><span class="highlight-label">要点</span><p>这套协议把反复审查变成有上限、可追踪的证据轮次：<code>ce-doc-review</code> 负责审查本身；循环负责准备覆盖、按缺陷家族修复、控制快照，以及判断是否真正收敛。</p></div>
 
-      <h2 id="mechanics">四个基础原语</h2>
-      <p>下面四个原语全部通过技能自带的 <code>scripts/loop-state.mjs</code> 和标准 Node 运行时执行。每个操作只运行一条 argv 命令，并在命令之外解析单个 JSON 结果；不能用 shell 管道、重定向、命令替换、回退运算符或 GNU 专用工具临时拼装替代方案。</p>
-      <aside class="callout callout-danger"><svg class="callout-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-danger"/></svg><div class="callout-body"><p class="callout-title">指纹必须真的算出来</p><p>执行 <code>node "$SKILL_DIR/scripts/loop-state.mjs" fingerprint --path "&lt;path&gt;"</code>。返回的 <code>sha256</code> 是文件原始字节的 64 位小写十六进制 SHA-256。绝不能写一个没从该结果中读到的摘要。需要指纹但 helper 无法运行时记 <code>unavailable</code>；还没走到指纹步骤就结束时记 <code>not_reached</code>。</p></div></aside>
+      <h2 id="mechanics">五个基础原语</h2>
+      <p>下面五个原语全部通过技能自带的 <code>scripts/loop-state.mjs</code> 和标准 Node 运行时执行。每个操作只运行一条 argv 命令，并在命令之外解析单个 JSON 结果；不能用 shell 管道、重定向、命令替换、回退运算符或 GNU 专用工具临时拼装替代方案。</p>
+      <aside class="callout callout-danger"><svg class="callout-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-danger"/></svg><div class="callout-body"><p class="callout-title">指纹必须带文件身份</p><p>执行 <code>node "$SKILL_DIR/scripts/loop-state.mjs" fingerprint --path "&lt;path&gt;"</code>。返回调用路径、解析后的 <code>realpath</code>、<code>dev</code>、<code>ino</code> 和原始字节 SHA-256。路径字段决定摘要属于哪个文件；不能依赖并行调用的显示顺序。需要指纹但 helper 无法运行时记 <code>unavailable</code>；还没走到指纹步骤就结束时记 <code>not_reached</code>。</p></div></aside>
       <div class="table-wrap"><table><thead><tr><th>原语</th><th>做法</th><th>失败时</th></tr></thead><tbody>
+      <tr><td><strong>Wave 原子校验</strong></td><td>执行一次 <code>validate-wave --product "&lt;product&gt;" --snapshot "&lt;snapshot&gt;" --expected-product-fingerprint "&lt;sha256&gt;" --expected-realpath "&lt;realpath&gt;" --expected-dev "&lt;dev&gt;" --expected-ino "&lt;ino&gt;" --receipt-reviewed-fingerprint "&lt;sha256&gt;" --receipt-result-fingerprint "&lt;sha256&gt;"</code>。单个 Node 进程读取产品和快照，返回带标签的预期产品、当前产品、快照、收据及等式检查。禁止用并行或批量调用分别计算两个摘要。</td><td>任何首次不一致都返回 <code>validation_anomaly</code>，不能提交或丢弃正式发现；用同一参数做一次全新原子复核。复核通过则继续；只有相同等式再次失败，循环才把 <code>product_unchanged</code> 归类为 <code>concurrent_change</code>，把其他指纹等式归类为 <code>integrity_failure</code>。不能重跑正式审查。</td></tr>
       <tr><td><strong>一次性快照与运行状态</strong></td><td>执行 <code>node "$SKILL_DIR/scripts/loop-state.mjs" init-run</code>。helper 安全创建全新的私有状态根、per-run 目录、<code>run-state.json</code> 和快照目录，返回 <code>run_id</code>、<code>run_dir</code>、<code>state_path</code>、<code>snapshot_dir</code>。它拒绝符号链接或非当前用户拥有的托管目录，把目录权限修复为 0700，把状态文件设为 0600，并且<strong>绝不复用已存在的运行目录</strong>。</td><td>无法创建或验证时返回 <code>Non-converged</code>；不能退化成在产品目录或产品路径上原地审查</td></tr>
       <tr><td><strong>目标解析</strong></td><td>执行 <code>node "$SKILL_DIR/scripts/loop-state.mjs" resolve-target --product "&lt;product&gt;"</code>。helper 使用 Node 的 <code>fs.realpathSync</code>，要求目标是现存普通文件，并返回 <code>realpath</code>、<code>dev</code>、<code>ino</code>、<code>mode</code> 和 <code>sha256</code>。符号链接产品路径会写穿到物理目标，但链接本身保持不变。</td><td>目标不存在、不是普通文件或无法安全解析时保持未收敛</td></tr>
-      <tr><td><strong>提交</strong></td><td>执行一条 argv helper 命令：<code>node "$SKILL_DIR/scripts/loop-state.mjs" commit --product "&lt;product&gt;" --validated "&lt;validated&gt;" --expected-fingerprint "&lt;sha256&gt;" --expected-realpath "&lt;realpath&gt;" --expected-dev "&lt;dev&gt;" --expected-ino "&lt;ino&gt;"</code>。helper 在同一进程中重新解析产品，比较物理目标身份和当前摘要，创建目标同目录的排他临时文件，复制已验证字节与原模式，并在原子重命名前立即再次完成全部身份和摘要检查。</td><td>任何检查变化时删除临时文件、不修改产品链接或目标字节、非零退出并返回 <code>status: concurrent_change</code>；其他失败同样清理临时文件并返回 <code>Non-converged</code></td></tr>
+      <tr><td><strong>提交</strong></td><td>执行一条 argv helper 命令：<code>node "$SKILL_DIR/scripts/loop-state.mjs" commit --product "&lt;product&gt;" --validated "&lt;validated&gt;" --validated-fingerprint "&lt;sha256&gt;" --expected-fingerprint "&lt;sha256&gt;" --expected-realpath "&lt;realpath&gt;" --expected-dev "&lt;dev&gt;" --expected-ino "&lt;ino&gt;"</code>。第一次 remediation commit 使用成功 <code>validate-wave</code> 的产品身份；每次循环自己提交成功后，立即运行 <code>resolve-target</code>，把新产品 fingerprint、realpath、dev、ino 提升为下一家族的预期身份。未改 canonical 结果使用其快照摘要；循环自己修改快照后，必须重新运行一次带标签的 <code>fingerprint</code> 并使用修改后字节的新摘要，不能复用修改前结果指纹或提交前产品身份。helper 再确认快照字节未变，重复产品身份与摘要检查，并在同目录原子重命名前立即检查。它能发现最终检查时已经可见的产品重定向或字节变化；stock Node 没有原子条件替换原语，因此最终检查之后、重命名之前发生的外部变化不在该 helper 的保证范围内。</td><td>最终检查观察到快照或产品变化时删除临时文件、不修改产品链接或目标字节、非零退出并返回 <code>status: concurrent_change</code>；其他失败同样清理临时文件并返回 <code>Non-converged</code></td></tr>
       </tbody></table></div>
 
       <figure class="diagram"><pre class="mermaid">
@@ -1026,7 +1027,7 @@ flowchart LR
       <article class="step"><div class="step-num">4</div><div class="step-body"><h3>预留审查者覆盖（不要在这一步记名单）</h3><p>Wave 0 阶段收据还不存在，所以这里<strong>不记录任何名单</strong>。第一份 <code>ce-doc-review</code> 调用者收据中选出的进程内名单才是权威结果，由 Pass 1 写入运行状态。不能复制或重做角色选择规则。每个已选进程内审查者都必须完成；可选跨模型同伴只提供额外信息。</p></div></article>
       <article class="step"><div class="step-num">5</div><div class="step-body"><h3>按影响范围决定准备深度</h3><p>多合同文档在 Pass 1 前建立 Change-Impact Graph、稳定纵向切片和证明义务。单合同文档先建立矩阵；当盘点或发现暴露跨合同边、相邻状态转换、运行时证明需求，或会影响邻近合同的修复时，再补充其他结构。</p></div></article>
       <article class="step"><div class="step-num">6</div><div class="step-body"><h3>定义证据工件如何关闭</h3><p>图边记录来源、目标、边类型、证据和状态；切片记录从权威到恢复的范围、所拥有的单元格/边和状态；证明义务记录目标单元格/边、方法、预期证据、结果、指纹和状态。</p><p>Remediation Neighborhood 包含已改动单元格，以及图上相连的调用者、消费者、反向分支、相邻转换、同级界面、fixture/oracle、元数据/交付门禁和有意保持不变的邻居。只有所有自有项目都已证明，或被当前指纹上的有效剩余风险覆盖，工件才算关闭。</p></div></article>
-      <article class="step"><div class="step-num">7</div><div class="step-body"><h3>维护持久运行状态</h3><p>把盘点、合同分类、矩阵、图边、切片、邻域、证明义务、审查者覆盖、指纹、修复映射、剩余风险、发现台账、工作单元计数和状态，全部写进上面「四个基础原语」定义的运行状态文件。运行状态和产品文档是两个文件，<strong>无法一步原子替换</strong>，所以固定顺序：<strong>先提交产品文档，再刷新运行状态</strong>。若在两者之间崩溃，运行状态描述的是上一个指纹——下一轮开始前会重新校验产品指纹从而发现它，处理方式是重读产品文档刷新记录，<strong>绝不是把那次修复再应用一遍</strong>。最终门禁再用最终指纹验证整条记录。</p><p>默认情况下，被审查文档仍是唯一产品工件。</p></div></article>
+      <article class="step"><div class="step-num">7</div><div class="step-body"><h3>维护持久运行状态</h3><p>把盘点、合同分类、矩阵、图边、切片、邻域、证明义务、审查者覆盖、指纹、修复映射、剩余风险、发现台账、工作单元计数和状态，全部写进上面「五个基础原语」定义的运行状态文件。运行状态和产品文档是两个文件，<strong>无法一步原子替换</strong>，所以固定顺序：<strong>先提交产品文档，再刷新运行状态</strong>。若在两者之间崩溃，运行状态描述的是上一个指纹——下一轮开始前会重新校验产品指纹从而发现它，处理方式是重读产品文档刷新记录，<strong>绝不是把那次修复再应用一遍</strong>。最终门禁再用最终指纹验证整条记录。</p><p>默认情况下，被审查文档仍是唯一产品工件。</p></div></article>
       </div>
 
       <h2 id="pass-1">Pass 1：独立审查轮次</h2>
@@ -1035,7 +1036,7 @@ flowchart LR
       <article class="step"><div class="step-num">2</div><div class="step-body"><h3>选择唯一正式调用路线</h3><p>优先直接 callable skill；不可用时使用一个宿主原生 child/isolated runner，并要求它加载正式 <code>ce-doc-review</code>、继承项目/工作树上下文、访问相同快照并返回完整响应。runner 只是调用适配器。</p></div></article>
       <article class="step"><div class="step-num">3</div><div class="step-body"><h3>派发前资格检查</h3><p>确认正式技能身份、精确参数 <code>mode:non-interactive artifact:none &lt;snapshot-path&gt;</code>、快照可见性、项目/工作树上下文、工具权限和完整响应通道。<code>artifact:none</code> 表示调用方拥有一次性快照并禁止相邻持久审查文件。无路线时是 <code>skill_unreachable</code>；slash/dollar 解析误用是 <code>invocation_adapter_error</code>，交接文本不得执行。</p></div></article>
       <article class="step"><div class="step-num">4</div><div class="step-body"><h3>只派发一次</h3><p>若能证明尚未派发，可选择另一条已合格路线；一旦可能已开始，绝不重试、并行调用或切换路线。运行、超时、响应缺失/截断、传输、实际技能/参数和 framing 错误都是 <code>invocation_execution_failure</code>。</p></div></article>
-      <article class="step"><div class="step-num">5</div><div class="step-body"><h3>验证 producer-owned 收据与字节</h3><p>所有终态都要求两个指纹、<code>selected_reviewers</code>、<code>required_reviewers</code>、完成/失败结果、修复数量、终态和 Applied-fix 归属。<code>complete</code>/<code>degraded</code> 还要求 opening/closing marker；<code>failed</code> 要求无成功 marker 的可解析失败收据。required 必须是 selected 子集，不能从名称推断。重新计算快照与产品指纹；任何不一致都是完整性失败，不能修改产品。</p></div></article>
+      <article class="step"><div class="step-num">5</div><div class="step-body"><h3>原子验证 producer-owned 收据与字节</h3><p>所有终态都要求两个指纹、<code>selected_reviewers</code>、<code>required_reviewers</code>、完成/失败结果、修复数量、终态和 Applied-fix 归属。<code>complete</code>/<code>degraded</code> 还要求 opening/closing marker；<code>failed</code> 要求无成功 marker 的可解析失败收据。required 必须是 selected 子集，不能从名称推断。</p><p>使用一次 <code>validate-wave</code> 将冻结产品身份、当前产品、快照和两个收据指纹绑定在同一 JSON 对象中。绝不通过并行或批量调用分别计算产品与快照摘要；调用位置、显示顺序、完成顺序和 transcript 顺序都不是身份。任何首次不一致都返回 <code>validation_anomaly</code>，不能提交或丢弃正式发现；用同一文件与收据原子复核一次。复核通过则替换异常结果继续；只有相同等式再次失败，循环才进入 <code>concurrent_change</code> 或 <code>integrity_failure</code> 分类。不能重跑正式审查。</p></div></article>
       <article class="step"><div class="step-num">6</div><div class="step-body"><h3>不要重做审查引擎职责</h3><p>文档分类、角色选择、审查派发、汇总、发现分层和 <code>safe_auto</code> 修复都由正式 <code>ce-doc-review</code> 负责。</p></div></article>
       <article class="step"><div class="step-num">7</div><div class="step-body"><h3>更新覆盖台账</h3><p>把返回发现与 Contract Matrix 及适用的 Change-Impact Graph 对齐。如果验证后的结果字节发生变化，就按新指纹刷新或重验全部覆盖工件。旧快照上的发现、零发现结论、证明结果和剩余风险在重验前都已过期。</p></div></article>
       </div>
@@ -1043,7 +1044,7 @@ flowchart LR
       <h3 id="failure-classes">一次轮次失败的两种类别</h3>
       <p>它们的提交行为完全不同，必须分开判断。<strong>可选跨模型同伴失败两类都不属于</strong>：除非正式技能把它标为必需，否则只作报告。</p>
       <div class="table-wrap"><table><thead><tr><th>类别</th><th>触发条件</th><th>提交行为</th></tr></thead><tbody>
-      <tr><td><strong>完整性失败</strong></td><td>指纹不一致、有无归属的 hunk、修复数量不符、收据缺字段、审查者集合自相矛盾，或 <code>complete</code>/<code>degraded</code>/<code>failed</code> 终态与实际完成和失败结果不一致</td><td>字节不可信：丢弃临时快照和本轮发现，<strong>绝不碰产品路径</strong></td></tr>
+      <tr><td><strong>完整性失败</strong></td><td>由一次全新、带标签的 <code>validate-wave</code> 复核确认的收据指纹等式失败、有无归属的 hunk、修复数量不符、收据缺字段、审查者集合自相矛盾，或 <code>complete</code>/<code>degraded</code>/<code>failed</code> 终态与实际完成和失败结果不一致。复核确认的产品身份或字节变化属于 <code>concurrent_change</code>，不是完整性失败。</td><td>字节不可信：丢弃临时快照和本轮发现，<strong>绝不碰产品路径</strong></td></tr>
       <tr><td><strong>覆盖缺口</strong></td><td>结构有效的 <code>degraded</code>：至少一个审查者完成并返回可用结果，同时至少一个正式技能标记为必需的审查者出现在失败结果中</td><td>可以提交已验证字节，但这一轮不是干净轮次：记录缺失视角，<strong>永远不能用来满足最终门禁</strong>。结构有效的 <code>failed</code> 表示没有任何可用审查结果；丢弃快照和发现并返回未收敛。</td></tr>
       </tbody></table></div>
 

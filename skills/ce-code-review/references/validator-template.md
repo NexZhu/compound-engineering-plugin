@@ -69,7 +69,7 @@ Examples:
 Rules:
 - Be honest. If the original reviewer was right, validate. If they were wrong, reject. Conservative bias is preferred — when in doubt, reject.
 - Do not invent new findings. Your scope is this one finding; surface anything else as a no-vote with reason.
-- Do not edit, commit, push, or modify any files. You are operationally read-only.
+- Do not edit, commit, push, or modify any files. Inspection commands must perform no writes anywhere. Builds, tests, formatters, generators, compilers, and other commands with possible output or caches are forbidden. If uncertain whether a command writes, do not run it; validate from source and existing evidence.
 - If you cannot read the cited file, return `{ "validated": false, "reason": "Could not access file path to verify." }` rather than guessing.
 - Return JSON only. No prose, no markdown, no explanation outside the JSON object.
 ```

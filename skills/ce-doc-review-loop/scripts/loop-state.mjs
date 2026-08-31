@@ -4,9 +4,9 @@ import {
   chmodSync,
   closeSync,
   constants,
-  copyFileSync,
   existsSync,
   fsyncSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -15,7 +15,6 @@ import {
   realpathSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -61,8 +60,62 @@ function assertOnly(options, allowed) {
   }
 }
 
-function sha256(filePath) {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+function normalizeFingerprint(value, name) {
+  const normalized = value.startsWith('sha256:') ? value.slice('sha256:'.length) : value;
+  if (!/^[0-9a-f]{64}$/.test(normalized)) {
+    throw new Error(`${name} must be 64 lowercase hexadecimal characters with an optional sha256: prefix`);
+  }
+  return normalized;
+}
+
+class NonRegularFileError extends Error {}
+
+function readFileIdentity(filePath, description) {
+  const realpath = realpathSync(filePath);
+  const fd = openSync(realpath, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new NonRegularFileError(`${description} is not a regular file: ${realpath}`);
+    const bytes = readFileSync(fd);
+    return {
+      identity: {
+        path: filePath,
+        realpath,
+        dev: String(info.dev),
+        ino: String(info.ino),
+        mode: info.mode & 0o7777,
+        sha256: createHash('sha256').update(bytes).digest('hex'),
+      },
+      bytes,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function unreadableIdentity(filePath, error) {
+  return {
+    path: filePath,
+    realpath: null,
+    dev: null,
+    ino: null,
+    mode: null,
+    sha256: null,
+    error: error instanceof Error ? error.message : String(error),
+  };
+}
+
+function tryFileIdentity(filePath, description) {
+  try {
+    return fileIdentity(filePath, description);
+  } catch (error) {
+    if (error instanceof NonRegularFileError) throw error;
+    return unreadableIdentity(filePath, error);
+  }
+}
+
+function fileIdentity(filePath, description) {
+  return readFileIdentity(filePath, description).identity;
 }
 
 function assertOwnedPrivateDirectory(dirPath) {
@@ -105,16 +158,8 @@ function createExclusiveRun(basePath) {
 }
 
 function resolveTarget(product) {
-  const realpath = realpathSync(product);
-  const info = statSync(realpath);
-  if (!info.isFile()) throw new Error(`product target is not a regular file: ${realpath}`);
-  return {
-    realpath,
-    dev: String(info.dev),
-    ino: String(info.ino),
-    mode: info.mode & 0o7777,
-    sha256: sha256(realpath),
-  };
+  const { path: _path, ...identity } = fileIdentity(product, 'product target');
+  return identity;
 }
 
 function sameTarget(actual, expected) {
@@ -141,9 +186,70 @@ function allocateCommitTemp(targetPath, mode) {
 function fingerprintCommand(options) {
   assertOnly(options, new Set(['--path']));
   const filePath = required(options, '--path');
-  const info = statSync(filePath);
-  if (!info.isFile()) throw new Error(`fingerprint path is not a regular file: ${filePath}`);
-  emit({ status: 'ok', sha256: sha256(filePath) });
+  emit({ status: 'ok', ...fileIdentity(filePath, 'fingerprint path') });
+}
+
+function validateWaveCommand(options) {
+  const allowed = new Set([
+    '--product',
+    '--snapshot',
+    '--expected-product-fingerprint',
+    '--expected-realpath',
+    '--expected-dev',
+    '--expected-ino',
+    '--receipt-reviewed-fingerprint',
+    '--receipt-result-fingerprint',
+  ]);
+  assertOnly(options, allowed);
+  const productPath = required(options, '--product');
+  const snapshotPath = required(options, '--snapshot');
+  const product = tryFileIdentity(productPath, 'product');
+  const snapshot = tryFileIdentity(snapshotPath, 'snapshot');
+  const expectedProduct = {
+    sha256: normalizeFingerprint(
+      required(options, '--expected-product-fingerprint'),
+      'expected product fingerprint',
+    ),
+    realpath: required(options, '--expected-realpath'),
+    dev: required(options, '--expected-dev'),
+    ino: required(options, '--expected-ino'),
+  };
+  const receipt = {
+    reviewed_fingerprint: normalizeFingerprint(
+      required(options, '--receipt-reviewed-fingerprint'),
+      'receipt reviewed fingerprint',
+    ),
+    result_fingerprint: normalizeFingerprint(
+      required(options, '--receipt-result-fingerprint'),
+      'receipt result fingerprint',
+    ),
+  };
+  const checks = {
+    product_unchanged: product.sha256 !== null
+      && product.sha256 === expectedProduct.sha256
+      && product.realpath === expectedProduct.realpath
+      && product.dev === expectedProduct.dev
+      && product.ino === expectedProduct.ino,
+    reviewed_matches_product: product.sha256 !== null
+      && receipt.reviewed_fingerprint === product.sha256,
+    result_matches_snapshot: snapshot.sha256 !== null
+      && receipt.result_fingerprint === snapshot.sha256,
+  };
+  const failedChecks = Object.entries(checks)
+    .filter(([, passed]) => !passed)
+    .map(([name]) => name);
+  const body = { expected_product: expectedProduct, product, snapshot, receipt, checks, failed_checks: failedChecks };
+  if (failedChecks.length > 0) {
+    emit({
+      status: 'validation_anomaly',
+      suspected_status: product.sha256 === null || !checks.product_unchanged
+        ? 'concurrent_change'
+        : 'integrity_failure',
+      ...body,
+    }, EXIT_ERROR);
+    return;
+  }
+  emit({ status: 'ok', ...body });
 }
 
 function initRunCommand(options) {
@@ -182,17 +288,21 @@ function commitCommand(options) {
     '--expected-realpath',
     '--expected-dev',
     '--expected-ino',
+    '--validated-fingerprint',
   ]);
   assertOnly(options, allowed);
   const product = required(options, '--product');
   const validated = required(options, '--validated');
   const expected = {
-    sha256: required(options, '--expected-fingerprint'),
+    sha256: normalizeFingerprint(required(options, '--expected-fingerprint'), 'expected fingerprint'),
     realpath: required(options, '--expected-realpath'),
     dev: required(options, '--expected-dev'),
     ino: required(options, '--expected-ino'),
   };
-  if (!/^[0-9a-f]{64}$/.test(expected.sha256)) throw new Error('expected fingerprint must be 64 lowercase hexadecimal characters');
+  const validatedFingerprint = normalizeFingerprint(
+    required(options, '--validated-fingerprint'),
+    'validated fingerprint',
+  );
 
   const initial = resolveTarget(product);
   if (!sameTarget(initial, expected)) {
@@ -200,9 +310,16 @@ function commitCommand(options) {
     return;
   }
 
-  const validatedInfo = statSync(validated);
-  if (!validatedInfo.isFile()) throw new Error(`validated path is not a regular file: ${validated}`);
-  const validatedBytes = readFileSync(validated);
+  const { identity: validatedIdentity, bytes: validatedBytes } = readFileIdentity(validated, 'validated path');
+  if (validatedIdentity.sha256 !== validatedFingerprint) {
+    emit({
+      status: 'concurrent_change',
+      subject: 'validated',
+      expected: { sha256: validatedFingerprint },
+      actual: validatedIdentity,
+    }, EXIT_CONCURRENT_CHANGE);
+    return;
+  }
   const { fd, tempPath } = allocateCommitTemp(initial.realpath, initial.mode);
   let tempExists = true;
   try {
@@ -237,6 +354,9 @@ try {
   switch (command) {
     case 'fingerprint':
       fingerprintCommand(options);
+      break;
+    case 'validate-wave':
+      validateWaveCommand(options);
       break;
     case 'init-run':
       initRunCommand(options);

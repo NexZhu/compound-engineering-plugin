@@ -630,6 +630,37 @@ describe("ce-code-review contract", () => {
     expect(validatorTemplate).toMatch(/Do not invent new findings/i)
   })
 
+  test("review inspection cannot create checkout artifacts", async () => {
+    const paths = [
+      "skills/ce-code-review/references/dispatch-reviewers.md",
+      "skills/ce-code-review/references/subagent-template.md",
+      "skills/ce-code-review/references/validator-batch-template.md",
+      "skills/ce-code-review/references/validator-template.md",
+      "skills/ce-code-review/references/scope.md",
+    ]
+    const contents = await Promise.all(paths.map(readRepoFile))
+    const dispatch = contents[0]
+    const scope = contents[4]
+
+    for (const content of contents) {
+      expect(content).toMatch(/no writes anywhere except|no writes anywhere|one permitted write/i)
+      expect(content).toMatch(/builds, tests, formatters, generators, compilers/i)
+      expect(content).toMatch(/uncertain whether a command writes.*do not run it/i)
+    }
+    expect(contents[1]).toMatch(/Only the supplied run-artifact path may be written/i)
+    expect(contents[1]).not.toMatch(/redirected outside the checkout/i)
+    expect(contents.join("\n")).toMatch(/go build \.\/cmd\/mock-upstream|commands with possible output or caches are forbidden/i)
+    for (const route of ["agent-native-reviewer", "learnings-researcher", "deployment-verification-agent"]) {
+      expect(dispatch).toContain(route)
+    }
+    expect(dispatch).toMatch(/generic conditional local prompt assets[\s\S]*append the exact read-only command boundary/i)
+    expect(dispatch).toMatch(/deployment-verification-agent[\s\S]*append that same read-only command boundary/i)
+    expect(dispatch).toMatch(/do not load `subagent-template\.md`/i)
+    expect(scope).toMatch(/Trivial-PR judgment[\s\S]*no writes anywhere/i)
+    expect(scope).toMatch(/no builds, tests, formatters, generators, compilers/i)
+    expect(scope).toMatch(/uncertain whether a command writes, do not run it/i)
+  })
+
   test("Stage 5c requires explicit local-apply authority and mode:agent is always report-only", async () => {
     const content = await readCodeReviewRuntimeContract()
     const template = await readRepoFile(

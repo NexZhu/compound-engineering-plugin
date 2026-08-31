@@ -227,7 +227,7 @@ Skip `ce-code-review` when:
 - **With base ref:** `/ce-code-review base:abc1234` or `base:origin/main`
 - **With plan:** `/ce-code-review plan:docs/plans/.../plan.md`
 
-Bare and `mode:agent` reviews are report-only and safe alongside browser tests on the same checkout. Do not run an explicitly authorized local-apply review against a checkout another agent is actively using.
+Bare and `mode:agent` reviews are report-only and safe alongside browser tests on the same checkout. Reviewer inspection is source-driven: builds, tests, formatters, generators, compilers, and commands with possible output or caches are not inspection commands and do not run. The private review run-artifact path is the sole write destination. Do not run an explicitly authorized local-apply review against a checkout another agent is actively using.
 
 ---
 

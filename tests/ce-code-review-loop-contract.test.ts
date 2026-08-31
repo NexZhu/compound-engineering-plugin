@@ -483,6 +483,19 @@ describe("ce-code-review-loop contract", () => {
     expect(review).toContain("working tree")
   })
 
+  test("rejects review-created checkout artifacts instead of cleaning them up", async () => {
+    const skill = await readFile(skillPath, "utf8")
+    const protocol = await readFile(protocolPath, "utf8")
+    const docs = await readFile(path.join(process.cwd(), "docs/skills/ce-code-review-loop.md"), "utf8")
+
+    for (const content of [skill, protocol, docs]) {
+      expect(content).toMatch(/status-visible path created or changed/i)
+      expect(content).toMatch(/temporary|disposable|generated/i)
+      expect(content).toMatch(/checkout drift|concurrent_change/i)
+      expect(content).toMatch(/never (clean|delete|ignore)|do not delete, ignore/i)
+    }
+  })
+
   test("documents canonical roster relationship validation", async () => {
     const protocol = await readFile(protocolPath, "utf8")
     const review = section(protocol, "## Canonical Review Wave", "## Finding Revalidation")

@@ -1032,21 +1032,22 @@ fi</code></pre>
       <figure class="diagram"><pre class="mermaid">
 flowchart TD
   W0["Wave 0：冻结与建模"] --> P1["Pass 1：正式全量审查"]
-  P1 --> V{"快照、收据、差异都有效？"}
-  V -->|否，且计一个单元| R{"连续第二次不一致？"}
-  R -->|是| N["Non-converged"]
-  R -->|否| P1
-  V -->|是| P2["Pass 2：按缺陷家族修复"]
+  P1 --> V["单进程 validate-wave"]
+  V -->|全部一致| P2["Pass 2：按缺陷家族修复"]
+  V -->|首次不一致| A["validation_anomaly"]
+  A --> R["同参数原子复核；不重跑审查"]
+  R -->|复核通过| P2
+  R -->|确认不一致| N["Non-converged"]
   P2 --> F["聚焦检查修复邻域"]
   F --> G["新全量审查门"]
   G --> Z{"最终快照零重大问题且无改动？"}
   Z -->|否| P2
   Z -->|是| C["Review loop converged"]
-      </pre><figcaption class="diagram-caption">校验失败的轮次也要消耗一个工作单元，因此熔断器一定会生效。</figcaption></figure>
+      </pre><figcaption class="diagram-caption">首次指纹不一致只触发一次带标签的原子复核，不得重跑正式审查；确认失败的轮次仍消耗一个工作单元。</figcaption></figure>
       <div class="timeline">
       <article class="step"><div class="step-num">0</div><div class="step-body"><h3>Wave 0：冻结输入并建立覆盖模型</h3><p>冻结原始 Markdown 字节并记录指纹。盘点所有规范性陈述、明确要求、合同、交叉引用和证明义务。只有当它们共享同一权威来源、生命周期和证明边界时，文档才算单合同；否则算多合同。</p><p>始终建立 Contract Matrix，把每个盘点项映射到单元格；任何未映射项都是阻塞项。多合同文档还要建立 Change-Impact Graph、稳定纵向切片和证明义务；单合同文档在出现跨合同边或相邻修复影响时再补这些结构。</p></div></article>
-      <article class="step"><div class="step-num">1</div><div class="step-body"><h3>Pass 1：在一次性快照上调用正式技能</h3><p>精确调用 <code>ce-doc-review mode:non-interactive artifact:none &lt;snapshot-path&gt;</code>。优先直接 callable route；否则只允许一个加载正式技能的宿主原生 runner。验证 producer-owned 收据；<code>complete</code>/<code>degraded</code> 还必须有 opening/closing marker，<code>failed</code> 必须是无成功 marker 的可解析失败收据。</p></div></article>
-      <article class="step"><div class="step-num">2</div><div class="step-body"><h3>Pass 2：按缺陷家族集中修复</h3><p>只处理引用证据和章节标题仍与已验证结果快照相符的问题。每个缺陷家族开始前，确认产品路径仍匹配最新指纹；在一次性快照中暂存机械性改动，并记录完整前后差异。</p><p>只有保持产品行为、范围、优先级和既定决定不变的证据支持型机械改动可以自动提交。涉及行为、范围、优先级、产品形态或既定决定的差异必须由用户明确决定。提交后重新计算指纹，并刷新或重验全部适用覆盖工件。</p></div></article>
+      <article class="step"><div class="step-num">1</div><div class="step-body"><h3>Pass 1：在一次性快照上调用正式技能</h3><p>精确调用 <code>ce-doc-review mode:non-interactive artifact:none &lt;snapshot-path&gt;</code>。优先直接 callable route；否则只允许一个加载正式技能的宿主原生 runner。验证 producer-owned 收据；<code>complete</code>/<code>degraded</code> 还必须有 opening/closing marker，<code>failed</code> 必须是无成功 marker 的可解析失败收据。</p><p>收据返回后，只运行一次带标签的 <code>validate-wave</code>：同一进程读取产品和快照，核对冻结产品身份、<code>reviewed_fingerprint</code> 与 <code>result_fingerprint</code>。禁止用两个并行摘要结果的位置判断身份。任何首次不一致都返回 <code>validation_anomaly</code>，不能提交或丢弃正式发现；用相同参数原子复核一次。复核通过则继续；只有相同等式再次失败，循环才归类为 <code>concurrent_change</code> 或 <code>integrity_failure</code>。不能重跑正式审查。</p></div></article>
+      <article class="step"><div class="step-num">2</div><div class="step-body"><h3>Pass 2：按缺陷家族集中修复</h3><p>只处理引用证据和章节标题仍与已验证结果快照相符的问题。每个缺陷家族开始前，确认产品路径仍匹配当前预期身份；在一次性快照中暂存机械性改动，并记录完整前后差异。</p><p>只有保持产品行为、范围、优先级和既定决定不变的证据支持型机械改动可以自动提交。修改暂存快照后，必须对这些精确字节重新运行带标签的 <code>fingerprint</code>。第一次提交使用最近成功 Wave 校验的产品身份；每次 loop-owned commit 成功后，立即运行 <code>resolve-target</code>，把新 fingerprint、realpath、dev、ino 作为下一缺陷家族的预期身份。不能复用修改前的 canonical 结果指纹，也不能在提交后继续使用旧产品身份。涉及行为、范围、优先级、产品形态或既定决定的差异必须由用户明确决定。提交后刷新或重验全部适用覆盖工件。</p></div></article>
       <article class="step"><div class="step-num">3</div><div class="step-body"><h3>后续轮次：先关邻域，再做全量门禁</h3><p>先用聚焦证据检查关闭受影响切片及图上相连的邻居，然后在新的临时快照上运行正式的全量 <code>ce-doc-review</code> 门禁。正式子技能没有“只审一个切片”的调用契约，局部检查不能冒充正式审查轮次。</p></div></article>
       <article class="step"><div class="step-num">4</div><div class="step-body"><h3>最终门禁</h3><p>按 <code>references/loop-protocol.md</code> 的「最终收敛门禁」执行。通常需要一份全新的全量临时快照审查；如果 Pass 1 一处修复都没应用，它已经审过最终字节，可直接充当门禁。只要结果指纹不是那个未变化的最终指纹，就开启一轮修复周期，并要求再做一次最终审查。</p></div></article>
       </div>
