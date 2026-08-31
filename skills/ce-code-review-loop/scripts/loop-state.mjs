@@ -71,12 +71,14 @@ function gitPaths(repo) {
 
 function fileRecord(absolute, path) {
   const info = lstatSync(absolute)
-  if (!info.isFile()) throw new Error(`non-regular path: ${path}`)
+  if (!info.isFile() && !info.isSymbolicLink()) throw new Error(`unsupported path: ${path}`)
+  const linkTarget = info.isSymbolicLink() ? Buffer.from(readlinkSync(absolute)) : null
   return {
     path,
+    kind: info.isSymbolicLink() ? "symlink" : "file",
     mode: info.mode & 0o777,
-    size: info.size,
-    sha256: digest(readFileSync(absolute)),
+    size: info.isSymbolicLink() ? linkTarget.length : info.size,
+    sha256: digest(info.isSymbolicLink() ? linkTarget : readFileSync(absolute)),
   }
 }
 
@@ -178,19 +180,21 @@ function artifactList(value) {
       || typeof entry.path !== "string"
       || !entry.path
       || paths.has(entry.path)
+      || entry.kind !== "file"
       || typeof entry.sha256 !== "string"
       || !/^[0-9a-f]{64}$/.test(entry.sha256)
       || typeof entry.mode !== "number"
       || typeof entry.size !== "number"
     ) return null
     paths.add(entry.path)
-    records.push({ path: entry.path, mode: entry.mode, size: entry.size, sha256: entry.sha256 })
+    records.push({ path: entry.path, kind: entry.kind, mode: entry.mode, size: entry.size, sha256: entry.sha256 })
   }
   return records
 }
 
 function recordEqual(left, right) {
   return left.path === right.path
+    && left.kind === right.kind
     && left.mode === right.mode
     && left.size === right.size
     && left.sha256 === right.sha256

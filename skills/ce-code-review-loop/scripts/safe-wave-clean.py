@@ -28,6 +28,7 @@ def record(fd: int, path: str) -> dict[str, object]:
         digest.update(chunk)
     return {
         "path": path,
+        "kind": "file",
         "mode": stat.S_IMODE(info.st_mode),
         "size": info.st_size,
         "sha256": digest.hexdigest(),

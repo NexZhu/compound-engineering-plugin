@@ -869,6 +869,31 @@ describe("loop-state helper", () => {
     expect(await helper(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)).toMatchObject({ status: "restored", clean: true })
   })
 
+  test("wave snapshots tolerate large ignored dependency trees", async () => {
+    const fixture = await createRepo()
+    await writeFile(path.join(fixture.repo, ".gitignore"), "ignored-tree/\n")
+    await git(fixture.repo, "add", ".gitignore")
+    await git(fixture.repo, "commit", "-m", "ignore dependency tree")
+    await mkdir(path.join(fixture.repo, "ignored-tree"))
+    for (let index = 0; index < 200; index += 1) {
+      await writeFile(path.join(fixture.repo, "ignored-tree", `artifact-${index}.bin`), `cache-${index}\n`)
+    }
+
+    const snapshotPath = path.join(fileTempRoot, `wave-${crypto.randomUUID()}.json`)
+    expect(await helper(
+      fixture.repo,
+      "wave-snapshot",
+      "--repo", fixture.repo,
+      "--base", fixture.baseSha,
+      "--snapshot", snapshotPath,
+    )).toMatchObject({
+      status: "captured",
+      clean: true,
+      ignored_paths: expect.arrayContaining(["ignored-tree/artifact-0.bin", "ignored-tree/artifact-199.bin"]),
+    })
+    expect(await helper(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)).toMatchObject({ status: "restored", clean: true })
+  })
+
   test("wave snapshots reject changed or pre-existing artifacts", async () => {
     const fixture = await createRepo()
     const preExisting = path.join(fixture.repo, "pre-existing.tmp")
