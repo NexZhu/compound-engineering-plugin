@@ -64,6 +64,13 @@ async function git(repo: string, ...args: string[]): Promise<string> {
   return result.stdout.trim()
 }
 
+async function helperResult(repo: string, ...args: string[]): Promise<{ code: number; body: Record<string, any> }> {
+  const result = await run(["node", helperPath, ...args], repo)
+  expect(result.stdout.trim(), result.stderr).not.toBe("")
+  expect(result.stdout.trim().split("\n"), result.stderr).toHaveLength(1)
+  return { code: result.code, body: JSON.parse(result.stdout) }
+}
+
 async function createRepo(): Promise<RepoFixture> {
   const repo = await mkdtemp(path.join(os.tmpdir(), "ce-review-loop-"))
   tempRoots.push(repo)
@@ -422,6 +429,9 @@ describe("ce-code-review-loop contract", () => {
     expect(skill).toContain('for c in node nodejs')
     for (const document of [skill, protocol]) {
       expect(document).toContain("preflight --repo <path> --base <ref>")
+      expect(document).toContain("wave-snapshot --repo <path> --base <resolved-base-sha> --snapshot <json-file>")
+      expect(document).toContain("wave-validate --repo <path> --snapshot <json-file>")
+      expect(document).toContain("wave-clean --repo <path> --snapshot <json-file> --artifacts <json-file>")
       expect(document).toContain("validate-review --repo <path> --expected <json-file> --review <json-file>")
       expect(document).toContain("validate-final --repo <path> --expected <json-file> --review <json-file>")
     }
@@ -454,8 +464,7 @@ describe("ce-code-review-loop contract", () => {
 
     expect(preflight).toMatch(/starting HEAD[\s\S]*(?:immutable|never overwrite)/i)
     expect(wave).toMatch(/(?:rewrite|refresh|generate|write)[\s\S]*expected JSON[\s\S]*current checkpoint HEAD/i)
-    expect(wave).toMatch(/before every canonical review|before invoking.*canonical/i)
-    expect(skill).toMatch(/per-wave expected JSON[\s\S]*current checkpoint HEAD/i)
+    expect(skill).toMatch(/per-wave expected JSON[\s\S]*current clean checkpoint HEAD/i)
     expect(skill).toMatch(/starting HEAD[\s\S]*(?:immutable|never overwrite)/i)
   })
 
@@ -483,16 +492,31 @@ describe("ce-code-review-loop contract", () => {
     expect(review).toContain("working tree")
   })
 
-  test("rejects review-created checkout artifacts instead of cleaning them up", async () => {
+  test("rejects unattributed or changed review-created checkout artifacts", async () => {
     const skill = await readFile(skillPath, "utf8")
     const protocol = await readFile(protocolPath, "utf8")
     const docs = await readFile(path.join(process.cwd(), "docs/skills/ce-code-review-loop.md"), "utf8")
 
     for (const content of [skill, protocol, docs]) {
-      expect(content).toMatch(/status-visible path created or changed/i)
-      expect(content).toMatch(/temporary|disposable|generated/i)
-      expect(content).toMatch(/checkout drift|concurrent_change/i)
-      expect(content).toMatch(/never (clean|delete|ignore)|do not delete, ignore/i)
+      expect(content).toMatch(/positively attributes|positive same-run attribution/i)
+      expect(content).toMatch(/changed after validation|current size, mode, and digest still match|whose bytes changed/i)
+      expect(content).toMatch(/concurrent_change|checkout drift/i)
+      expect(content).toMatch(/preserve|remaining byte/i)
+    }
+  })
+
+  test("restores only positively attributed new wave artifacts", async () => {
+    const skill = await readFile(skillPath, "utf8")
+    const protocol = await readFile(protocolPath, "utf8")
+    const docs = await readFile(path.join(process.cwd(), "docs/skills/ce-code-review-loop.md"), "utf8")
+
+    for (const content of [skill, protocol, docs]) {
+      expect(content).toMatch(/pre-wave snapshot|wave snapshot/i)
+      expect(content).toMatch(/positively attributes|positive same-run attribution/i)
+      expect(content).toMatch(/size, mode, and digest|exact size, mode, and digest/i)
+      expect(content).toMatch(/ignored/i)
+      expect(content).toMatch(/rerun `wave-validate`|repeats the full comparison/i)
+      expect(content).toMatch(/pre-existing|existed before the wave/i)
     }
   })
 
@@ -782,6 +806,105 @@ describe("loop-state helper", () => {
       head_sha: clean.headSha,
       clean: true,
     })
+  })
+  test("wave snapshots allow only exact post-review restoration", async () => {
+    const fixture = await createRepo()
+    await writeFile(path.join(fixture.repo, ".gitignore"), "ignored-cache/\n")
+    await git(fixture.repo, "add", ".gitignore")
+    await git(fixture.repo, "commit", "-m", "ignore cache")
+    fixture.headSha = await git(fixture.repo, "rev-parse", "HEAD")
+
+    const snapshotPath = path.join(fileTempRoot, `wave-${crypto.randomUUID()}.json`)
+    const captured = await helper(
+      fixture.repo,
+      "wave-snapshot",
+      "--repo", fixture.repo,
+      "--base", fixture.baseSha,
+      "--snapshot", snapshotPath,
+    )
+    expect(captured).toMatchObject({ status: "captured", clean: true, ignored_paths: [] })
+
+    const buildArtifact = path.join(fixture.repo, "mock-upstream")
+    await writeFile(buildArtifact, "binary\n")
+    const restored = await helperResult(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)
+    expect(restored.code).toBe(0)
+    expect(restored.body).toMatchObject({
+      status: "restorable_artifacts",
+      created_artifacts: [{ path: "mock-upstream" }],
+    })
+    const duplicateCleanupPath = path.join(fileTempRoot, `cleanup-duplicate-${crypto.randomUUID()}.json`)
+    await writeFile(duplicateCleanupPath, JSON.stringify([restored.body.created_artifacts[0], restored.body.created_artifacts[0]]))
+    expect(await helper(
+      fixture.repo,
+      "wave-clean",
+      "--repo", fixture.repo,
+      "--snapshot", snapshotPath,
+      "--artifacts", duplicateCleanupPath,
+    )).toMatchObject({ status: "malformed", reason: "artifacts" })
+    expect(await readFile(buildArtifact, "utf8")).toBe("binary\n")
+    const cleanupPath = path.join(fileTempRoot, `cleanup-${crypto.randomUUID()}.json`)
+    await writeFile(cleanupPath, JSON.stringify(restored.body.created_artifacts))
+    expect(await helper(
+      fixture.repo,
+      "wave-clean",
+      "--repo", fixture.repo,
+      "--snapshot", snapshotPath,
+      "--artifacts", cleanupPath,
+    )).toMatchObject({ status: "cleaned", removed_paths: ["mock-upstream"] })
+    expect(await helper(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)).toMatchObject({ status: "restored", clean: true })
+
+    await mkdir(path.join(fixture.repo, "ignored-cache"))
+    await writeFile(path.join(fixture.repo, "ignored-cache/cache.bin"), "cache\n")
+    const ignored = await helperResult(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)
+    expect(ignored.code).toBe(0)
+    expect(ignored.body).toMatchObject({
+      status: "restorable_artifacts",
+      created_ignored_artifacts: [{ path: "ignored-cache/cache.bin" }],
+    })
+    await writeFile(cleanupPath, JSON.stringify(ignored.body.created_ignored_artifacts))
+    expect(await helper(fixture.repo, "wave-clean", "--repo", fixture.repo, "--snapshot", snapshotPath, "--artifacts", cleanupPath)).toMatchObject({
+      status: "cleaned",
+      removed_paths: ["ignored-cache/cache.bin"],
+    })
+    expect(await helper(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)).toMatchObject({ status: "restored", clean: true })
+  })
+
+  test("wave snapshots reject changed or pre-existing artifacts", async () => {
+    const fixture = await createRepo()
+    const preExisting = path.join(fixture.repo, "pre-existing.tmp")
+    await writeFile(preExisting, "owner=user\n")
+    const snapshotPath = path.join(fileTempRoot, `wave-${crypto.randomUUID()}.json`)
+    const captured = await helper(
+      fixture.repo,
+      "wave-snapshot",
+      "--repo", fixture.repo,
+      "--base", fixture.baseSha,
+      "--snapshot", snapshotPath,
+    )
+    expect(captured).toMatchObject({ status: "captured", clean: false, untracked_paths: ["pre-existing.tmp"] })
+
+    await writeFile(preExisting, "owner=changed\n")
+    const changed = await helperResult(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)
+    expect(changed.code).toBe(0)
+    expect(changed.body).toMatchObject({ status: "concurrent_change", changed_paths: ["pre-existing.tmp"] })
+
+    await writeFile(fixture.activePath, "value=tracked-change\n")
+    const tracked = await helperResult(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)
+    expect(tracked.code).toBe(0)
+    expect(tracked.body.status).toBe("concurrent_change")
+    expect(tracked.body.changed_paths).toContain("active.txt")
+    await writeFile(fixture.activePath, "value=bad\n")
+    await writeFile(preExisting, "owner=user\n")
+
+    const createdPath = path.join(fixture.repo, "created.tmp")
+    await writeFile(createdPath, "review-created\n")
+    const restorable = await helper(fixture.repo, "wave-validate", "--repo", fixture.repo, "--snapshot", snapshotPath)
+    const cleanupPath = path.join(fileTempRoot, `cleanup-${crypto.randomUUID()}.json`)
+    await writeFile(cleanupPath, JSON.stringify(restorable.created_artifacts))
+    await writeFile(createdPath, "changed-after-validation\n")
+    const refused = await helper(fixture.repo, "wave-clean", "--repo", fixture.repo, "--snapshot", snapshotPath, "--artifacts", cleanupPath)
+    expect(refused).toMatchObject({ status: "concurrent_change", changed_paths: ["created.tmp"] })
+    expect(await readFile(createdPath, "utf8")).toBe("changed-after-validation\n")
   })
 
   test("preflight freezes the merge base when the supplied base advances after divergence", async () => {

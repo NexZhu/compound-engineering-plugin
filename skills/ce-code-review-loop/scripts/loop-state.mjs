@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { fileURLToPath } from "node:url"
 
 function regularPath(repo, absolute, { allowMissingLeaf = false } = {}) {
   const rel = relative(repo, absolute)
@@ -66,6 +67,182 @@ function gitPaths(repo) {
     stdio: ["ignore", "pipe", "pipe"],
   })
   return [...new Set(`${changed}${untracked}`.split("\0").filter(Boolean))].sort()
+}
+
+function fileRecord(absolute, path) {
+  const info = lstatSync(absolute)
+  if (!info.isFile()) throw new Error(`non-regular path: ${path}`)
+  return {
+    path,
+    mode: info.mode & 0o777,
+    size: info.size,
+    sha256: digest(readFileSync(absolute)),
+  }
+}
+
+function pathRecords(repo, args) {
+  return nulPaths(gitBytes(repo, args)).map((path) => fileRecord(resolve(repo, path), path))
+}
+
+function waveState(repo) {
+  const branch = git(repo, ["symbolic-ref", "--quiet", "--short", "HEAD"], { allowFailure: true })
+  const headSha = git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], { allowFailure: true })
+  if (!branch || !headSha) return null
+  try {
+    const trackedPaths = nulPaths(gitBytes(repo, ["diff", "--name-only", "-z", "HEAD"]))
+    const untracked = pathRecords(repo, ["ls-files", "--others", "--exclude-standard", "-z"])
+    const ignored = pathRecords(repo, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])
+    return { branch, head_sha: headSha, tracked_paths: trackedPaths, untracked, ignored }
+  } catch {
+    return null
+  }
+}
+
+function recordMap(records) {
+  return new Map(records.map((record) => [record.path, record]))
+}
+
+function changedRecordPaths(expected, observed) {
+  const left = recordMap(expected)
+  const right = recordMap(observed)
+  const paths = [...new Set([...left.keys(), ...right.keys()])].sort()
+  return paths.filter((path) => JSON.stringify(left.get(path)) !== JSON.stringify(right.get(path)))
+}
+
+function waveSnapshot(repo, base, snapshotFile) {
+  const entry = preflight(repo, base)
+  if (entry.input !== "valid" || !snapshotFile) return { status: "malformed", reason: "input" }
+  const state = waveState(repo)
+  if (!state) return { status: "malformed", reason: "state" }
+  try {
+    if (existsSync(snapshotFile)) return { status: "malformed", reason: "artifact_exists" }
+    atomicWriteJson(snapshotFile, { version: 1, repo: realpathSync(repo), ...state })
+  } catch {
+    return { status: "malformed", reason: "snapshot" }
+  }
+  return {
+    status: "captured",
+    clean: state.tracked_paths.length === 0 && state.untracked.length === 0,
+    branch: state.branch,
+    head_sha: state.head_sha,
+    tracked_paths: state.tracked_paths,
+    untracked_paths: state.untracked.map(({ path }) => path),
+    ignored_paths: state.ignored.map(({ path }) => path),
+  }
+}
+
+function waveValidate(repo, snapshotFile) {
+  const expected = readJson(snapshotFile)
+  if (!expected || expected.version !== 1 || expected.repo !== realpathSync(repo)) return { status: "malformed", reason: "snapshot" }
+  const observed = waveState(repo)
+  if (!observed) return { status: "malformed", reason: "state" }
+  const changedTracked = JSON.stringify(expected.tracked_paths) === JSON.stringify(observed.tracked_paths)
+    ? []
+    : [...new Set([...expected.tracked_paths, ...observed.tracked_paths])].sort()
+  const changedUntracked = changedRecordPaths(expected.untracked, observed.untracked)
+  const changedIgnored = changedRecordPaths(expected.ignored, observed.ignored)
+  const expectedUntracked = new Set(expected.untracked.map(({ path }) => path))
+  const expectedIgnored = new Set(expected.ignored.map(({ path }) => path))
+  const createdArtifacts = observed.untracked.filter(({ path }) => !expectedUntracked.has(path))
+    .sort((a, b) => a.path.localeCompare(b.path))
+  const createdIgnoredArtifacts = observed.ignored.filter(({ path }) => !expectedIgnored.has(path))
+    .sort((a, b) => a.path.localeCompare(b.path))
+  const changedPaths = [...new Set([
+    ...changedTracked,
+    ...changedUntracked.filter((path) => expectedUntracked.has(path)),
+    ...changedIgnored.filter((path) => expectedIgnored.has(path)),
+  ])].sort()
+  if (observed.branch !== expected.branch || observed.head_sha !== expected.head_sha || changedPaths.length > 0) {
+    return { status: "concurrent_change", branch: observed.branch, head_sha: observed.head_sha, changed_paths: changedPaths }
+  }
+  if (createdArtifacts.length > 0 || createdIgnoredArtifacts.length > 0) {
+    return {
+      status: "restorable_artifacts",
+      created_paths: createdArtifacts.map(({ path }) => path),
+      created_ignored_paths: createdIgnoredArtifacts.map(({ path }) => path),
+      created_artifacts: createdArtifacts,
+      created_ignored_artifacts: createdIgnoredArtifacts,
+    }
+  }
+  return { status: "restored", clean: observed.tracked_paths.length === 0 && observed.untracked.length === 0, branch: observed.branch, head_sha: observed.head_sha }
+}
+
+function artifactList(value) {
+  if (!Array.isArray(value)) return null
+  const records = []
+  const paths = new Set()
+  for (const entry of value) {
+    if (
+      !entry
+      || typeof entry !== "object"
+      || typeof entry.path !== "string"
+      || !entry.path
+      || paths.has(entry.path)
+      || typeof entry.sha256 !== "string"
+      || !/^[0-9a-f]{64}$/.test(entry.sha256)
+      || typeof entry.mode !== "number"
+      || typeof entry.size !== "number"
+    ) return null
+    paths.add(entry.path)
+    records.push({ path: entry.path, mode: entry.mode, size: entry.size, sha256: entry.sha256 })
+  }
+  return records
+}
+
+function recordEqual(left, right) {
+  return left.path === right.path
+    && left.mode === right.mode
+    && left.size === right.size
+    && left.sha256 === right.sha256
+}
+
+function pythonCommand() {
+  for (const candidate of [["python3"], ["python"], ["py", "-3"]]) {
+    try {
+      execFileSync(candidate[0], [...candidate.slice(1), "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)"], {
+        stdio: ["ignore", "ignore", "ignore"],
+      })
+      return candidate
+    } catch {}
+  }
+  return null
+}
+
+function safeWaveClean(repo, artifactsFile) {
+  const python = pythonCommand()
+  if (!python) return { status: "concurrent_change", reason: "safe_filesystem_primitives_unavailable" }
+  try {
+    const script = fileURLToPath(new URL("./safe-wave-clean.py", import.meta.url))
+    const stdout = execFileSync(python[0], [...python.slice(1), script, realpathSync(repo), artifactsFile], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim()
+    const result = JSON.parse(stdout)
+    return result && typeof result === "object" && !Array.isArray(result)
+      ? result
+      : { status: "concurrent_change", reason: "safe_cleanup_result" }
+  } catch {
+    return { status: "concurrent_change", reason: "safe_cleanup_failed" }
+  }
+}
+
+function waveClean(repo, snapshotFile, artifactsFile) {
+  const expected = readJson(snapshotFile)
+  const requested = readJsonValue(artifactsFile)
+  if (!expected || expected.version !== 1 || expected.repo !== realpathSync(repo)) return { status: "malformed", reason: "snapshot" }
+  const requestedRecords = artifactList(requested)
+  if (!requestedRecords) return { status: "malformed", reason: "artifacts" }
+  const observed = waveState(repo)
+  if (!observed) return { status: "malformed", reason: "state" }
+  const byPath = new Map([...observed.untracked, ...observed.ignored].map((record) => [record.path, record]))
+  const preExisting = new Set([...expected.untracked, ...expected.ignored].map(({ path }) => path))
+  for (const record of requestedRecords) {
+    if (preExisting.has(record.path)) return { status: "concurrent_change", changed_paths: [record.path] }
+    const current = byPath.get(record.path)
+    if (!current || !recordEqual(current, record)) return { status: "concurrent_change", changed_paths: [record.path] }
+  }
+  if (requestedRecords.length === 0) return { status: "cleaned", removed_paths: [] }
+  return safeWaveClean(repo, artifactsFile)
 }
 
 function commitPaths(repo, parent, commit) {
@@ -175,13 +352,17 @@ function canonicalTrackedDigest(repo, baseSha, headSha, branch) {
   return digest(Buffer.from(JSON.stringify(canonical({ base_sha: baseSha, head_sha: headSha, branch, tracked_files: trackedFiles, changed_files: changedFiles }))))
 }
 
-function readJson(file) {
+function readJsonValue(file) {
   try {
-    const value = JSON.parse(readFileSync(file, "utf8"))
-    return value && typeof value === "object" && !Array.isArray(value) ? value : null
+    return JSON.parse(readFileSync(file, "utf8"))
   } catch {
     return null
   }
+}
+
+function readJson(file) {
+  const value = readJsonValue(file)
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null
 }
 
 function uniqueStrings(value) {
@@ -1444,6 +1625,12 @@ if (!options) {
   const result = preflight(options.repo, options.base)
   if (!INPUTS.has(result.input)) result.input = "git_error"
   emit(result)
+} else if (command === "wave-snapshot") {
+  emit(waveSnapshot(options.repo, options.base, options.snapshot))
+} else if (command === "wave-validate") {
+  emit(waveValidate(options.repo, options.snapshot))
+} else if (command === "wave-clean") {
+  emit(waveClean(options.repo, options.snapshot, options.artifacts))
 } else if (command === "validate-review" || command === "validate-final") {
   emit(validateReview(options.repo, options.expected, options.review, { final: command === "validate-final" }))
 } else if (command === "cycle-authorize") {
