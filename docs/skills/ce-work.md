@@ -117,6 +117,8 @@ A task is not done when the code compiles. Before changing behavior, `ce-work` d
 
 Standalone shipping is not done until a `ce-code-review` receipt exists or the shipping summary carries an exact skip phrase (`Code review: skipped (mechanical diff)` or `Code review: skipped (ce-code-review unavailable)`). Mechanical means formatting, dep bumps, lint-only, or generated artifacts only. Review is read-only. `ce-work` applies eligible fixes afterward, then sends any actionable remainder through a four-option residual gate (apply / file tickets / accept with durable sink / stop). "Accept" requires a real durable record. Return-to-caller mode leaves review to the caller (for example `lfg`).
 
+Review lifecycle takes precedence over receipt, skip, fallback, and residual handling. A canonical `cross_model.status: blocked` with non-empty `unresolved_obligations` stops shipping even when the review's top-level status is `degraded` or `failed`. `ce-work` retains and reports the unchanged run ID, artifact path, and full obligations with their existing job IDs/directories, returning recovery to `ce-code-review` rather than starting a fresh review or applying findings. Ordinary nonblocked unavailability still permits the documented skip or interactive harness-native fallback.
+
 Every PR description includes a `Post-Deploy Monitoring & Validation` section. If there is truly no production impact, the section still exists with that as the recorded decision.
 
 ### Smart triage on bare prompts

@@ -24,7 +24,7 @@ Reviewer personas are selected in layers. The persona catalog in `references/per
 - `api-contract-reviewer` — routes, serializers, type signatures, versioning
 - `data-migration-reviewer` — migration files / schema dumps / backfills (see spawn gate in Stage 3)
 - `reliability-reviewer` — error handling, retries, timeouts, background jobs
-- `adversarial-reviewer` lens — >=50 changed code lines, or auth / payments / persistence writes / event publication / retry or concurrency semantics / external APIs, or a **silent-pass verification mechanism** regardless of size. Satisfy this lens with the independent cross-model adversarial pass when a sanctioned peer job starts successfully. Dispatch the in-process `adversarial-reviewer` when the peer cannot start, when fold-in runs the did-not-run fallback, or when fold-in restores local after a failed same-route rate-limit retry; do not run both same-brief reviews.
+- `adversarial-reviewer` lens — >=50 changed code lines, or auth / payments / persistence writes / event publication / retry or concurrency semantics / external APIs, or a **silent-pass verification mechanism** regardless of size. Satisfy this lens with the first usable review from the bound cross-model candidate sequence. Dispatch the in-process `adversarial-reviewer` when external traversal terminates without a usable review; an unresolved peer stops with a retained lifecycle obligation instead. Do not run both same-brief reviews.
 - `previous-comments-reviewer` — PR with existing review comments (PR-only, comment-gated)
 
 **Stack-specific conditional (per diff):** `julik-frontend-races-reviewer` (Stimulus/Turbo, DOM events, async UI) and `swift-ios-reviewer` (Swift/SwiftUI/UIKit, entitlements, Core Data, `.pbxproj`).
@@ -92,9 +92,9 @@ Distinguish an empty successful search from a failed or unavailable search:
 
 **Do not collapse** when any gate condition fails — the gate keys on risk, not size alone (a 12-line auth change still needs the full roster). When in doubt, run the full roster.
 
-### Stage 3d: Bind the adversarial route and final roster
+### Stage 3d: Bind the adversarial route and initial roster
 
-Complete this stage **before reading persona prompt assets, `references/dispatch-reviewers.md`, or entering Stage 4** — that reference's persona-file instructions are valid only once the exclusive peer-or-fallback route is bound. It owns the exclusive choice between a cross-model adversarial peer and the in-process `adversarial-reviewer`; later stages consume that choice and must not decide it again, except the fold-in did-not-run fallback or the fold-in in-process restore after a failed same-route rate-limit retry.
+Complete this stage before local dispatch. For local scope (`standalone` or `local-aligned`), bind the finite ordered external candidates, capture one immutable snapshot, prepare and start candidate 1, then materialize the initial local roster. Stage 4 exclusively owns peer collection, later candidate attempts, and local adversarial fallback dispatch after external exhaustion.
 
 Generate the review run ID now so both routes share one artifact directory:
 
@@ -111,14 +111,14 @@ RUN_DIR="$SCRATCH_ROOT/ce-code-review/$RUN_ID";
 echo "$RUN_DIR";
 ```
 
-When adversarial was selected and scope is `local-aligned` or standalone, read `references/cross-model-review.md` from this skill's directory in full, attest the host, resolve and sanction one fixed route, and make its required egress announcement. Before start, write the dedicated host-vetted constraints file and use the manifest helper to capture the complete immutable tracked snapshot, changed-file manifest, and exact diff that the reference defines. Keep host constraints separate from the untrusted manifest, diff, and repository data. Then start the detached peer with `CROSS_MODEL_MANIFEST_FILE` and persist its job ID, target, requested model/reasoning, immutable identity, recorded budget, and start epoch in working state.
+When adversarial was selected and scope is `standalone` or `local-aligned`, read `references/cross-model-review.md`, attest the host, resolve and sanction the ordered candidates, and disclose every possible recipient. Write the dedicated host-vetted constraints file. Keep host constraints separate from the untrusted manifest, diff, and repository data. Capture one complete immutable tracked snapshot, create the first route-specific attempt manifest, and start candidate 1 with both `CROSS_MODEL_MANIFEST_FILE` and `CROSS_MODEL_ATTEMPT_FILE`.
 
-- If the runner returns a job ID, the peer owns the adversarial lens for this run. Remove `adversarial-reviewer` from the local roster immediately. Do not read its local persona asset or dispatch it later except when the owning fold-in rules require the did-not-run fallback.
-- If no job starts because of dispatch infrastructure, use only the bounded identical-start recovery from `references/cross-model-review.md`: keep target, route, model, effort, immutable manifest/snapshot, and budget fixed. If recovery returns a job ID, follow the branch above. When recovery is exhausted or the peer was never eligible, keep the in-process adversarial reviewer.
+- A pending external sequence reserves the adversarial roster slot, so `adversarial-reviewer` stays out of the initial local roster whether candidate 1 starts or records no-job evidence. Failed attempts never enter the reviewer roster.
+- Stage 4 owns collection and traversal. Advance through the bound sequence until one peer returns a usable review or terminal traversal is exhausted; the latter restores and dispatches the local reviewer. An unresolved current attempt permits only its canonical blocked handoff, not another dispatch.
 - In `pr-remote` / `branch-remote`, do not start the peer; keep the selected in-process adversarial reviewer because it can inspect the reviewed refs.
 
 When a job ID is returned and task tracking is active, add a distinct task that names the independent cross-model adversarial review. Keep it in progress while the detached job runs, then record its terminal outcome when the artifact is collected. Never create this task before a peer starts or leave it behind when the local adversarial fallback runs.
 
-Do not proceed until the final local roster is materialized. This is a routing boundary, not a preference: a started peer and the in-process adversarial reviewer must never both receive the same review brief.
+Do not proceed until the initial local roster is materialized. This is a routing boundary, not a preference: a started peer and the in-process adversarial reviewer must never both receive the same review brief.
 
-Announce that final team before spawning, as a user-facing summary: name the always-on reviewers plainly, and for each conditional reviewer give the one-line reason it was added (the real concern, not the keyword that matched). Do **not** put local reviewer model-tier labels (`[session model]`/`[mid-tier]`) or scope-mode codenames in this announce — those are internal. Still decide each local reviewer's tier here and keep it in working state for Stage 4. The cross-model line is separate and follows the receipt-aware model/reasoning and route wording in its reference. This is progress reporting, not a blocking confirmation.
+Announce the currently materialized team before spawning, as a user-facing summary: name the always-on reviewers plainly, and for each conditional reviewer give the one-line reason it was added (the real concern, not the keyword that matched). When external traversal later restores the local adversarial reviewer, report that roster change before dispatching it. Do **not** put local reviewer model-tier labels (`[session model]`/`[mid-tier]`) or scope-mode codenames in either announcement — those are internal. Still decide each local reviewer's tier here and keep it in working state for Stage 4. The cross-model line is separate and follows the receipt-aware model/reasoning and route wording in its reference. This is progress reporting, not a blocking confirmation.

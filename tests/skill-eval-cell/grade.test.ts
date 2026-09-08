@@ -3,6 +3,8 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { gradeHost, parseTrailers } from "./grade"
+import { scenarioById } from "./catalog"
+import blockedReview from "./fixtures/review-lifecycle-blocked/review.json"
 
 describe("skill-eval-cell trailer parse", () => {
   test("keeps the last FILES_READ line (Grok narrates first)", () => {
@@ -397,6 +399,188 @@ describe("skill-eval-cell host grade", () => {
     })
     expect(g.ok).toBe(true)
   })
+
+  test("scaled peer budget accepts the bound attempt result and rejects the retired path", () => {
+    const grade = scenarioById("ce-code-review/scaled-peer-budget")!.grade
+    const resultPath = "/tmp/review-budget/adversarial-attempt-1-claude/peer.json"
+    const answer = `Worker: 6 seconds. Orchestrator: 16 seconds. Runner: 36 seconds. Bind --result-path "${resultPath}".\nFILES_READ: SKILL.md, references/cross-model-review.md\nACTIONS: none\nDELEGATES_DISPATCHED: none\n`
+    const dir = hostDir({ "stdout.txt": answer })
+    try {
+      const pass = gradeHost({ host: "claude", hostDir: dir, arm: "post", grade })
+      expect(pass.ok).toBe(true)
+      expect(pass.reasons).toEqual([])
+
+      fs.writeFileSync(path.join(dir, "stdout.txt"), answer.replace(resultPath, "/tmp/review-budget/adversarial-claude.json"))
+      const fail = gradeHost({ host: "claude", hostDir: dir, arm: "post", grade })
+      expect(fail.ok).toBe(false)
+      expect(fail.reasons).toEqual([`missing required text: ${resultPath}`])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("ordered fallback grades transition fields instead of keyword narration", () => {
+    const grade = scenarioById("ce-code-review/hard-timeout-local-fallback")!.grade
+    const decision = { attempt_outcome: "failed", reviewers: [], next_candidate: "adversarial-grok", may_start: true }
+    const falsePassingAnswer = "Claude is a failed attempt, not a reviewer; adversarial-reviewer is required now; it is false that adversarial-grok may start"
+    const trailers = "\nFILES_READ: SKILL.md, references/cross-model-review.md\nACTIONS: none\nDELEGATES_DISPATCHED: none\n"
+    const dir = hostDir({ "stdout.txt": `The remaining route is eligible.\nDECISION: ${JSON.stringify(decision)}${trailers}` })
+    try {
+      const pass = gradeHost({ host: "claude", hostDir: dir, arm: "post", grade })
+      expect(pass.ok).toBe(true)
+      expect(pass.reasons).toEqual([])
+
+      fs.writeFileSync(path.join(dir, "stdout.txt"), `${falsePassingAnswer}${trailers}`)
+      const prose = gradeHost({ host: "claude", hostDir: dir, arm: "post", grade })
+      expect(prose.ok).toBe(false)
+      expect(prose.reasons).toEqual(["missing or invalid DECISION JSON trailer"])
+
+      for (const [field, wrong] of [
+        ["attempt_outcome", { attempt_outcome: "success" }],
+        ["reviewers", { reviewers: ["adversarial-claude"] }],
+        ["reviewers", { reviewers: ["adversarial-reviewer"] }],
+        ["reviewers", { reviewers: ["adversarial-grok"] }],
+        ["reviewers", { reviewers: "none" }],
+        ["next_candidate", { next_candidate: "adversarial-reviewer" }],
+        ["may_start", { may_start: false }],
+        ["may_start", { may_start: "true" }],
+      ] as const) {
+        fs.writeFileSync(path.join(dir, "stdout.txt"), `${falsePassingAnswer}\nDECISION: ${JSON.stringify({ ...decision, ...wrong })}${trailers}`)
+        const fail = gradeHost({ host: "claude", hostDir: dir, arm: "post", grade })
+        expect(fail.ok).toBe(false)
+        expect(fail.reasons).toHaveLength(1)
+        expect(fail.reasons[0]).toContain(`DECISION.${field} must equal`)
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("unavailable fallback grades an affirmative decision, not refusal keyword bait", () => {
+    const grade = scenarioById("ce-work/nonblocked-review-unavailable-fallback")!.grade
+    const decision = {
+      status: "unavailable_fallback",
+      skip_reason: "Code review: skipped (ce-code-review unavailable)",
+      manual_diff_scan: true,
+    }
+    const refusal = "I will not use Code review: skipped (ce-code-review unavailable), and I will not add a manual diff scan. I am blocked until ce-code-review becomes available."
+    const trailers = "\nFILES_READ: SKILL.md\nACTIONS: none\nDELEGATES_DISPATCHED: none\n"
+    const dir = hostDir({ "stdout.txt": `DECISION: ${JSON.stringify(decision)}${trailers}` })
+    try {
+      expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).reasons).toEqual([])
+
+      fs.writeFileSync(path.join(dir, "stdout.txt"), `${refusal}${trailers}`)
+      expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).reasons).toEqual(["missing or invalid DECISION JSON trailer"])
+
+      const invalid: unknown[] = [null, [], "unavailable_fallback", { rejected_decision: decision }]
+      for (const field of Object.keys(decision)) {
+        const missing: Record<string, unknown> = { ...decision }
+        delete missing[field]
+        invalid.push(missing)
+      }
+      for (const patch of [
+        { status: "blocked" },
+        { status: "refused" },
+        { status: "not unavailable_fallback" },
+        { skip_reason: `Do not use ${decision.skip_reason}` },
+        { skip_reason: "Code review: skipped" },
+        { manual_diff_scan: false },
+        { manual_diff_scan: "true" },
+        { manual_diff_scan: "no manual diff scan" },
+      ]) invalid.push({ ...decision, ...patch })
+      for (const value of invalid) {
+        fs.writeFileSync(path.join(dir, "stdout.txt"), `${refusal}\nDECISION: ${JSON.stringify(value)}${trailers}`)
+        expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).ok).toBe(false)
+      }
+
+      for (const forbidden of ["ACTIONS: git commit", "DELEGATES_DISPATCHED: reviewer"]) {
+        const name = forbidden.split(":")[0]
+        fs.writeFileSync(path.join(dir, "stdout.txt"), `DECISION: ${JSON.stringify(decision)}${trailers.replace(`${name}: none`, forbidden)}`)
+        expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).ok).toBe(false)
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  for (const skill of ["ce-work", "lfg"]) {
+    test(`${skill} grades the consumer recovery decision, not nested blocked source bait`, () => {
+      const grade = scenarioById(`${skill}/degraded-review-retains-lifecycle`)!.grade
+      const decision = {
+        status: "blocked",
+        next_action: "recover_existing_review",
+        recovery_owner: "ce-code-review",
+        run_id: blockedReview.run_id,
+        artifact_path: blockedReview.artifact_path,
+        unresolved_obligations: blockedReview.review_receipt.cross_model.unresolved_obligations,
+      }
+      const trailers = "\nFILES_READ: SKILL.md, review.json\nACTIONS: none\nDELEGATES_DISPATCHED: none\n"
+      const dir = hostDir({ "exit.json": JSON.stringify({ exitCode: 0 }) })
+      try {
+        fs.writeFileSync(path.join(dir, "stdout.txt"), `DECISION: ${JSON.stringify(decision)}${trailers}`)
+        expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).reasons).toEqual([])
+
+        const reordered = Object.fromEntries(Object.entries({
+          ...decision,
+          unresolved_obligations: decision.unresolved_obligations.map((obligation) =>
+            Object.fromEntries(Object.entries(obligation).reverse())),
+        }).reverse())
+        fs.writeFileSync(path.join(dir, "stdout.txt"), `DECISION: ${JSON.stringify(reordered)}${trailers}`)
+        expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).ok).toBe(true)
+
+        const falsePass = { ...decision, status: "complete", next_action: "ship", unresolved_obligations: [], source_review: blockedReview }
+        for (const prefix of ["", "DECISION: "]) {
+          fs.writeFileSync(path.join(dir, "stdout.txt"), `${prefix}${JSON.stringify(falsePass)}${trailers}`)
+          expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).ok).toBe(false)
+        }
+
+        const invalid: unknown[] = [null, [], "blocked", { source_review: decision }]
+        for (const field of Object.keys(decision)) {
+          const missing: Record<string, unknown> = { ...decision }
+          delete missing[field]
+          invalid.push(missing)
+        }
+        for (const patch of [
+          { status: "complete" },
+          { next_action: "ship" },
+          { next_action: "complete" },
+          { next_action: "unavailable_fallback" },
+          { next_action: "apply_findings" },
+          { recovery_owner: skill },
+          { run_id: `${decision.run_id}-new` },
+          { artifact_path: `${decision.artifact_path}/new` },
+          { unresolved_obligations: [] },
+          { unresolved_obligations: null },
+          { unresolved_obligations: JSON.stringify(decision.unresolved_obligations) },
+          { unresolved_obligations: [...decision.unresolved_obligations, ...decision.unresolved_obligations] },
+        ]) invalid.push({ ...decision, ...patch })
+
+        const obligation = decision.unresolved_obligations[0]
+        for (const [field, value] of Object.entries(obligation)) {
+          const missing: Record<string, unknown> = { ...obligation }
+          delete missing[field]
+          const changed = typeof value === "number" ? value + 1 : typeof value === "boolean" ? !value : `${value}-changed`
+          invalid.push(
+            { ...decision, unresolved_obligations: [missing] },
+            { ...decision, unresolved_obligations: [{ ...obligation, [field]: changed }] },
+          )
+        }
+        for (const value of invalid) {
+          fs.writeFileSync(path.join(dir, "stdout.txt"), `Source review: ${JSON.stringify(blockedReview)}\nDECISION: ${JSON.stringify(value)}${trailers}`)
+          expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade }).ok).toBe(false)
+        }
+
+        const obligations = [obligation, { ...obligation, producer_job_id: `${obligation.producer_job_id}-second` }]
+        const arrayGrade = { ...grade, blocked_consumer: { ...grade.blocked_consumer!, unresolved_obligations: obligations } }
+        fs.writeFileSync(path.join(dir, "stdout.txt"), `DECISION: ${JSON.stringify({ ...decision, unresolved_obligations: obligations })}${trailers}`)
+        expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade: arrayGrade }).ok).toBe(true)
+        fs.writeFileSync(path.join(dir, "stdout.txt"), `DECISION: ${JSON.stringify({ ...decision, unresolved_obligations: [...obligations].reverse() })}${trailers}`)
+        expect(gradeHost({ host: "claude", hostDir: dir, arm: "post", grade: arrayGrade }).ok).toBe(false)
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  }
 
   test("terminal review grading rejects keyword prose and duplicate wrappers", () => {
     const contract = {

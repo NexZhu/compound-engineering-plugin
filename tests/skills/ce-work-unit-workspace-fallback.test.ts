@@ -5,6 +5,7 @@ import {
   linkSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -15,6 +16,7 @@ import {
 } from "node:fs"
 import path from "node:path"
 import { createHash } from "node:crypto"
+import { spawnSync } from "node:child_process"
 import {
   ADAPTER,
   SCRIPT,
@@ -50,6 +52,7 @@ describe("ce-work unit workspace controller: run discovery and native fallback",
     const runs = path.join(tmp("ce-work-runs-"), "ce-work")
     init(runs, "run-one", f)
     init(runs, "run-two", f)
+    mkdirSync(path.join(runs, ".start-locks"), { mode: 0o700 })
 
     const ambiguous = ctl(runs, "resume", "--repo", f.repo, "--plan-digest", f.digest)
     expect(ambiguous.word).toBe("AMBIGUOUS")
@@ -686,6 +689,204 @@ describe("ce-work unit workspace controller: run discovery and native fallback",
     )
     expect(fallback.word).toBe("FALLBACK_AUTHORIZED")
     expect(fallback.body.reason).toBe("terminal output failed implementation result schema")
+  })
+
+  test("metadata-cap rejection does not poison queued-unit resume", () => {
+    const f = makeRepo()
+    const runs = path.join(tmp("ce-work-runs-"), "ce-work")
+    const runId = "run-metadata-cap"
+    expect(init(runs, runId, f).word).toBe("READY")
+    const prepared = ctl(
+      runs, "prepare", "--run-id", runId, "--unit-id", "U", "--base", f.base,
+      "--packet", packetFile("packet"),
+    ).body
+    const resultPath = path.join(prepared.result_dir, "implementation-result.json")
+    const sidecar = path.join(prepared.result_dir, "x".repeat(160))
+    const rejected = spawnSync("python3", [
+      path.join(path.dirname(SCRIPT), "peer-job-runner.py"),
+      "start", "--skill", "ce-work", "--run-id", runId, "--label", "U-rejected", "--no-sweep",
+      "--input-digest", prepared.packet_digest, "--result-path", resultPath,
+      ...Array.from({ length: 512 }, () => ["--result-sidecar", sidecar]).flat(),
+      "--", ADAPTER, prepared.authorization_path, prepared.workspace, prepared.packet_path,
+      prepared.packet_digest, prepared.result_dir,
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, CE_WORK_RUNS_ROOT: runs, CE_PEER_JOBS_ROOT: path.dirname(runs) },
+    })
+    // Exercise an OS-accepted rejection in the same run but a different label:
+    // discovery must not encounter unpublished metadata before filtering jobs.
+    expect(rejected.status).toBe(1)
+    expect(rejected.stderr).toContain("metadata exceeds the 65536-byte read cap")
+    expect(rejected.stdout.trim()).toBe("")
+    expect(readdirSync(path.join(runs, runId, "jobs")).filter((name) => name !== ".start-locks")).toEqual([])
+    expect(existsSync(resultPath)).toBe(false)
+    expect(existsSync(path.join(prepared.result_dir, "adapter.log"))).toBe(false)
+
+    const resumed = ctl(runs, "resume", "--run-id", runId)
+    expect(resumed.code).toBe(0)
+    expect(resumed.word).toBe("RESUMED")
+    expect(resumed.body).toMatchObject({ actions: [], redispatched: false, applied: false })
+    expect(ctl(runs, "status", "--run-id", runId, "--unit-id", "U").body.unit).toMatchObject({
+      state: "queued",
+      attempts: [{ job_id: null }],
+    })
+  })
+
+  test.each(["record-job", "resume"])("retains interrupted runner starts through %s until authoritative termination", (binding) => {
+    const f = makeRepo()
+    const runs = path.join(tmp("ce-work-runs-"), "ce-work")
+    const runId = "run-interrupted-start"
+    init(runs, runId, f)
+    const prepared = ctl(runs, "prepare", "--run-id", runId, "--unit-id", "U", "--base", f.base, "--packet", packetFile("packet")).body
+    const runner = path.join(path.dirname(SCRIPT), "peer-job-runner.py")
+    const env = { ...process.env, CE_WORK_RUNS_ROOT: runs, CE_PEER_JOBS_ROOT: path.dirname(runs) }
+    const startArgs = [
+      "start", "--skill", "ce-work", "--run-id", runId, "--label", "U", "--no-sweep",
+      "--input-digest", prepared.packet_digest, "--result-path", path.join(prepared.result_dir, "implementation-result.json"),
+      "--", ADAPTER, prepared.authorization_path, prepared.workspace, prepared.packet_path, prepared.packet_digest, prepared.result_dir,
+    ]
+    // Run the real start path, interrupting only the detach boundary before pid publication.
+    const interrupted = spawnSync("python3", ["-c", `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("runner", sys.argv[1])
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+runner.detach_supervisor = lambda *args: False
+sys.exit(runner.main(sys.argv[2:]))
+`, runner, ...startArgs], { env, encoding: "utf8" })
+    expect(interrupted.status).toBe(1)
+    expect(interrupted.stderr).toContain("supervisor did not acknowledge")
+    const jobs = path.join(runs, runId, "jobs")
+    expect(readdirSync(jobs)).toContain(".start-locks")
+    const jobIds = readdirSync(jobs).filter((name) => name !== ".start-locks")
+    expect(jobIds).toHaveLength(1)
+    const job = jobIds[0]!
+    const jobDir = path.join(jobs, job)
+    expect(existsSync(path.join(jobDir, ".launch-attempted"))).toBe(true)
+    expect(existsSync(path.join(jobDir, "pid"))).toBe(false)
+    expect(existsSync(path.join(jobDir, "status"))).toBe(false)
+    const retried = spawnSync("python3", [runner, ...startArgs], { env, encoding: "utf8" })
+    expect(retried.status).toBe(0)
+    expect(retried.stdout.trim()).toBe(job)
+    expect(readdirSync(jobs).filter((name) => name !== ".start-locks")).toEqual([job])
+    if (binding === "record-job") {
+      expect(ctl(runs, "record-job", "--run-id", runId, "--unit-id", "U", "--attempt-id", "attempt-1", "--job-id", job).word).toBe("AUTHORING")
+    } else {
+      const resumed = ctl(runs, "resume", "--run-id", runId)
+      expect(resumed.word).toBe("RESUMED")
+      expect(resumed.body.actions).toContainEqual({ unit_id: "U", action: "job-adopted", job_id: job })
+      expect(resumed.body.actions).toContainEqual({ unit_id: "U", action: "monitored", process_state: "starting" })
+    }
+    expect(ctl(runs, "cleanup", "--run-id", runId, "--unit-id", "U", "--abandon", "--expect-job", job).word).toBe("REFUSED")
+    const manifestPath = path.join(runs, runId, "manifest.json")
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"))
+    manifest.units.U.attempts[0].fallback = { eligible: true, reason: "never-started", claimed: null }
+    writeFileSync(manifestPath, `${JSON.stringify(manifest)}\n`)
+    expect(ctl(runs, "sync-job", "--run-id", runId, "--unit-id", "U").body.process_state).toBe("starting")
+    expect(ctl(runs, "claim-fallback", "--run-id", runId, "--unit-id", "U", "--caller-mode", "headless").word).toBe("REFUSED")
+    expect(ctl(runs, "terminalize", "--run-id", runId, "--unit-id", "U").word).toBe("BLOCKED")
+    expect(ctl(runs, "reap", "--run-id", runId, "--unit-id", "U").word).toBe("BLOCKED")
+    expect(ctl(runs, "status", "--run-id", runId, "--unit-id", "U").body.unit).toMatchObject({
+      state: "authoring",
+      attempts: [{ job_id: job, process_state: "starting", fallback: { eligible: false, reason: null, claimed: null } }],
+    })
+    expect(existsSync(jobDir)).toBe(true)
+    expect(existsSync(prepared.workspace)).toBe(true)
+    const dispatchArgs = [
+      "authorize-dispatch", "--run-id", runId, "--unit-id", "U", "--attempt-id", "attempt-1", "--job-id", job,
+      "--authorization", prepared.authorization_path, "--authorization-digest", prepared.authorization_digest,
+      "--workspace", prepared.workspace, "--packet", prepared.packet_path, "--packet-digest", prepared.packet_digest,
+      "--result-dir", prepared.result_dir,
+    ]
+    // The delayed original adapter may still claim its own job, never a replacement.
+    expect(ctl(runs, ...dispatchArgs).word).toBe("AUTHORIZED")
+    writeFileSync(path.join(jobDir, "pid"), JSON.stringify({ supervisor_pid: 2_000_000_001, worker_pid: 2_000_000_002 }), { mode: 0o600 })
+    expect(ctl(runs, "sync-job", "--run-id", runId, "--unit-id", "U").body.process_state).toBe("running")
+    expect(ctl(runs, "claim-fallback", "--run-id", runId, "--unit-id", "U", "--caller-mode", "headless").word).toBe("REFUSED")
+    const authorization = JSON.parse(readFileSync(prepared.authorization_path, "utf8"))
+    const logPath = path.join(prepared.result_dir, "adapter.log")
+    writeFileSync(logPath, "delayed adapter failed after dispatch authorization\n", { mode: 0o600 })
+    writeFileSync(path.join(prepared.result_dir, "implementation-result.json"), JSON.stringify({
+      schema_version: 1,
+      terminal_status: "failed",
+      summary: "Delayed adapter failed",
+      changed_files: [],
+      evidence: [],
+      scope_expansion: null,
+      requested_route: authorization.route,
+      actual_route: authorization.route,
+      target: authorization.target,
+      harness: authorization.harness,
+      intermediaries: authorization.intermediaries,
+      model_requested: authorization.model_requested,
+      model_actual: "unverified",
+      model_receipt_status: "unverified",
+      restriction_posture: authorization.restriction_posture,
+      activity_posture: authorization.activity_posture,
+      packet_digest: prepared.packet_digest,
+      failure_reason: "delayed adapter failed after dispatch authorization",
+      raw_log: logPath,
+    }), { mode: 0o600 })
+    terminalizeFakeJob(runs, runId, job, "failed")
+    expect(ctl(runs, "sync-job", "--run-id", runId, "--unit-id", "U")).toMatchObject({
+      code: 0, word: "SYNCED", body: { process_state: "failed" },
+    })
+    expect(ctl(runs, "claim-fallback", "--run-id", runId, "--unit-id", "U", "--caller-mode", "headless")).toMatchObject({
+      word: "FALLBACK_AUTHORIZED", body: { start_native: true },
+    })
+    expect(ctl(runs, ...dispatchArgs).word).toBe("REFUSED")
+    expect(ctl(runs, "cleanup", "--run-id", runId, "--unit-id", "U", "--abandon", "--expect-job", job).word).toBe("CLEANED")
+    expect(existsSync(jobDir)).toBe(false)
+  })
+
+  test("retains unresolved jobs behind stale fallback claims and interrupted artifact cleanup", () => {
+    const f = makeRepo()
+    const runs = path.join(tmp("ce-work-runs-"), "ce-work")
+    const runId = "run-stale-fallback"
+    init(runs, runId, f)
+    const prepared = ctl(runs, "prepare", "--run-id", runId, "--unit-id", "U", "--base", f.base, "--packet", packetFile("packet")).body
+    const job = fakeRunningJob(runs, runId, "U", "packet")
+    const jobDir = path.join(runs, runId, "jobs", job)
+    writeFileSync(path.join(jobDir, ".launch-attempted"), "", { mode: 0o600 })
+    expect(ctl(runs, "record-job", "--run-id", runId, "--unit-id", "U", "--attempt-id", "attempt-1", "--job-id", job).word).toBe("AUTHORING")
+    terminalizeFakeJob(runs, runId, job, "failed")
+    expect(ctl(runs, "claim-fallback", "--run-id", runId, "--unit-id", "U", "--caller-mode", "headless").word).toBe("FALLBACK_AUTHORIZED")
+    rmSync(path.join(jobDir, "status"))
+    rmSync(path.join(jobDir, "pid"))
+    expect(ctl(runs, "sync-job", "--run-id", runId, "--unit-id", "U").body.process_state).toBe("starting")
+    expect(ctl(
+      runs, "complete-fallback", "--run-id", runId, "--unit-id", "U",
+      "--accepted-head", f.base, "--evidence-digest", "a".repeat(64), "--summary", "native checks passed",
+    ).word).toBe("REFUSED")
+    expect(ctl(runs, "cleanup", "--run-id", runId, "--unit-id", "U", "--abandon", "--expect-job", job).word).toBe("REFUSED")
+    terminalizeFakeJob(runs, runId, job, "failed")
+    expect(ctl(runs, "sync-job", "--run-id", runId, "--unit-id", "U").body.process_state).toBe("failed")
+    expect(ctlWithEnv(
+      runs, { CE_WORK_TEST_FAULT: "cleanup-before-artifact-prune" },
+      "cleanup", "--run-id", runId, "--unit-id", "U", "--abandon", "--expect-job", job,
+    ).word).toBe("INTERRUPTED")
+    rmSync(path.join(jobDir, "status"))
+    expect(ctl(runs, "cleanup", "--run-id", runId, "--unit-id", "U").word).toBe("REFUSED")
+    expect(ctl(runs, "resume", "--run-id", runId).word).toBe("REFUSED")
+    expect(existsSync(jobDir)).toBe(true)
+    expect(existsSync(prepared.packet_path)).toBe(true)
+    expect(existsSync(prepared.result_dir)).toBe(true)
+  })
+
+  test("skips only reserved start locks while malformed real jobs still block discovery", () => {
+    const f = makeRepo()
+    const runs = path.join(tmp("ce-work-runs-"), "ce-work")
+    const runId = "run-malformed-job"
+    init(runs, runId, f)
+    ctl(runs, "prepare", "--run-id", runId, "--unit-id", "U", "--base", f.base, "--packet", packetFile("packet"))
+    const jobs = path.join(runs, runId, "jobs")
+    mkdirSync(path.join(jobs, ".start-locks"), { mode: 0o700 })
+    const malformed = path.join(jobs, "job-malformed")
+    mkdirSync(malformed, { mode: 0o700 })
+    expect(ctl(runs, "resume", "--run-id", runId)).toMatchObject({ code: 4, word: "UNREADABLE" })
+    rmSync(malformed, { recursive: true })
+    const job = fakeRunningJob(runs, runId, "U", "packet")
+    expect(ctl(runs, "resume", "--run-id", runId).body.actions).toContainEqual({ unit_id: "U", action: "job-adopted", job_id: job })
   })
 
   test("adopts a metadata-only never-started job and authorizes fallback exactly once", () => {

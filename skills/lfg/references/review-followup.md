@@ -20,13 +20,13 @@ Load `ce-code-review` from the host catalog's listed path. A host skill named `r
 ce-code-review mode:agent plan:<plan-path-from-step-1>
 ```
 
-Read the **Actionable Findings** summary and artifact path. Do not pass `mode:autofix`.
+Capture the review envelope and artifact path before accepting the **Actionable Findings** summary. Do not pass `mode:autofix`.
 
 Pass the plan file path from step 1 so `ce-code-review` can verify requirements completeness. Also read any findings stamped `settled_conflict` (each names the conflicting KTD). Stamped preference-grade findings proceed (they are report-only) but must flow into step 6's residual record.
 
 `mode:agent` is report-only **by design** — it surfaces findings but never edits the tree; LFG applies the eligible ones in step 5. When narrating progress to the user, frame this as "review found X -> applied X in step 5," not as "code review did not auto-fix." A report-only review followed by an LFG-applied fix is the intended contract, not a gap.
 
-Capture parsed JSON (`status`, `actionable_findings`, `findings`, `artifact_path`, `run_id`) or the markdown Actionable Findings section. If `status` is `failed`, stop and surface `reason`.
+Capture parsed JSON (`status`, `actionable_findings`, `findings`, `artifact_path`, `run_id`, `review_receipt`, `coverage`) or the markdown report with its retained `review.json`. Apply step 4's lifecycle gate first using `review_receipt.cross_model` (also projected in `coverage.cross_model`). On that stop, report the blocker with unchanged `run_id`, `artifact_path`, and full `unresolved_obligations`, including `producer_job_id` and `job_dir`. Retain all run artifacts and job directories, and hand recovery back to `ce-code-review` for that existing job through its owning lifecycle protocol. Empty findings are not completed residual handling. Only after the gate clears, if `status` is `failed`, stop and surface `reason`.
 
 ## Step 5 — apply and persist review fixes
 

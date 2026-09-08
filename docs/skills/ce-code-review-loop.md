@@ -75,7 +75,7 @@ This boundary keeps remote publication and history-shaping decisions with the us
 
 Convergence is about the final reviewed state, not round count. Progressive failure migration — one repaired layer exposing a deeper sibling or caller defect — is ordinary progress. Oscillation is different: the same issue reappears, fixes alternate between incompatible states, sibling paths repeatedly contradict each other, or the trajectory stops improving.
 
-The loop reports `Non-converged` when it encounters a decision blocker, malformed or incomplete canonical review, required-reviewer coverage gap, failed verification, concurrent checkout change, oscillation, or exhausted work-unit budget. The report preserves verified local commits and identifies the next bounded cycle rather than presenting partial evidence as success.
+The loop reports `Non-converged` when it encounters a decision blocker, malformed or incomplete canonical review, required-reviewer coverage gap, blocked peer lifecycle, failed verification, concurrent checkout change, oscillation, or exhausted work-unit budget. A supported `blocked_lifecycle` result retains the separate unresolved obligation, prepared attempt, canonical artifact path, and runner job/run identity. It accepts no findings and authorizes no fresh dispatch; the next action is recovery and terminal collection for that existing job. The report preserves verified local commits rather than presenting partial evidence as success.
 
 ## Ownership boundary
 

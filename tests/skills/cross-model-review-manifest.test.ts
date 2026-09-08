@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test"
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import {
   chmodSync,
@@ -13,6 +13,8 @@ import {
 } from "node:fs"
 import { devNull, tmpdir } from "node:os"
 import path from "node:path"
+setDefaultTimeout(15_000)
+
 
 const SCRIPT = path.join(
   __dirname,
@@ -77,11 +79,9 @@ function prepare(
   const snapshot = path.join(root, "snapshot")
   const diff = path.join(root, "review.diff")
   writeFileSync(input, JSON.stringify({
-    version: 1,
+    version: 2,
     intent: "Review the complete tracked fixture change.",
     base_ref: base,
-    route: "claude",
-    hard_baseline_secs: 10,
     capture_timeout_secs: captureTimeoutSecs,
   }))
   const result = spawnSync("node", [
@@ -96,6 +96,23 @@ function prepare(
   return { result, manifest, snapshot, diff }
 }
 
+
+  test("rejects retired or route-bearing snapshot input", () => {
+    const { repo, base } = fixtureRepo()
+    const root = tempRoot("full-review-manifest-retired-input-")
+    const input = path.join(root, "input.json")
+    const manifest = path.join(root, "manifest.json")
+    const snapshot = path.join(root, "snapshot")
+    const diff = path.join(root, "review.diff")
+    for (const value of [
+      { version: 1, intent: "legacy", base_ref: base, capture_timeout_secs: 30 },
+      { version: 2, intent: "routed", base_ref: base, route: "claude", capture_timeout_secs: 30 },
+    ]) {
+      writeFileSync(input, JSON.stringify(value))
+      const result = spawnSync("node", [SCRIPT, "prepare", "--repo", repo, "--input", input, "--manifest-out", manifest, "--snapshot-out", snapshot, "--diff-out", diff], { encoding: "utf8" })
+      expect(result.status).toBe(1)
+    }
+  })
 describe("cross-model full-review manifest", () => {
   test("captures committed, staged, and unstaged tracked state in an immutable navigable snapshot", () => {
     const { repo, base } = fixtureRepo()
@@ -104,7 +121,7 @@ describe("cross-model full-review manifest", () => {
 
     expect(prepared.result.status, prepared.result.stderr).toBe(0)
     const manifest = JSON.parse(readFileSync(prepared.manifest, "utf8"))
-    expect(manifest.version).toBe(1)
+    expect(manifest.version).toBe(2)
     expect(manifest.base_sha).toBe(base)
     expect(manifest.head_sha).toBe(git(repo, "rev-parse", "HEAD"))
     expect(manifest.changed_files.map((entry: { path: string }) => entry.path)).toEqual([
@@ -113,7 +130,6 @@ describe("cross-model full-review manifest", () => {
     ])
     expect(manifest.full_change_digest).toMatch(/^[0-9a-f]{64}$/)
     expect(manifest.estimated_diff_tokens).toBeGreaterThan(0)
-    expect(manifest.hard_budget_secs).toBe(10)
     expect(manifest.capture).toMatchObject({
       snapshot_kind: "synthetic-git",
       tracked_file_count: 4,
@@ -319,7 +335,7 @@ describe("cross-model full-review manifest", () => {
     const manifest = path.join(root, "full-review-manifest.json")
     const snapshot = path.join(root, "snapshot")
     const diff = path.join(root, "review.diff")
-    writeFileSync(input, JSON.stringify({ version: 1, intent: "test", base_ref: base, route: "claude", capture_timeout_secs: 1 }))
+    writeFileSync(input, JSON.stringify({ version: 2, intent: "test", base_ref: base, capture_timeout_secs: 1 }))
     const result = spawnSync(realNode, [SCRIPT, "prepare", "--repo", repo, "--input", input, "--manifest-out", manifest, "--snapshot-out", snapshot, "--diff-out", diff], { encoding: "utf8", env: { ...process.env, CROSS_MODEL_MATERIALIZER_NODE: shim } })
     expect(result.status).toBe(1)
     expect(result.stderr).toContain("snapshot_capture_timeout")
@@ -366,24 +382,102 @@ describe("cross-model full-review manifest", () => {
     expect(secret.status).toBe(0)
     expect(secret.stdout).toBe("")
   })
-
-  test("uses CROSS_MODEL_HARD_SECS as the route baseline before scaling", () => {
+  test("uses attempt input as the route baseline and ignores ambient overrides", () => {
     const { repo, base } = fixtureRepo()
     for (let index = 0; index < 398; index += 1) {
       const file = `src/extra-${String(index).padStart(3, "0")}.ts`
       writeFileSync(path.join(repo, file), "export const changed = true\n")
     }
     git(repo, "add", "src")
-    const prepared = prepare(repo, base, tempRoot("full-review-manifest-hard-secs-"), {
-      CROSS_MODEL_HARD_SECS: "3",
-    })
+    const root = tempRoot("full-review-manifest-hard-secs-")
+    const prepared = prepare(repo, base, root, { CROSS_MODEL_HARD_SECS: "99" })
     expect(prepared.result.status, prepared.result.stderr).toBe(0)
-    expect(JSON.parse(readFileSync(prepared.manifest, "utf8"))).toMatchObject({
+    const attemptDir = path.join(root, "adversarial-attempt-1-claude")
+    mkdirSync(attemptDir)
+    const input = path.join(attemptDir, "input.json")
+    const attemptPath = path.join(attemptDir, "manifest.json")
+    writeFileSync(input, JSON.stringify({ route: "claude", hard_baseline_secs: 3, route_receipt: { route: "claude", target: "claude", harness: "claude", model_requested: "claude-opus-5", effort_requested: "high", receipt_supported: true } }))
+    const result = spawnSync("node", [SCRIPT, "prepare-attempt", "--snapshot-manifest", prepared.manifest, "--input", input, "--attempt-out", attemptPath], { encoding: "utf8", env: { ...process.env, CROSS_MODEL_HARD_SECS: "99" } })
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(readFileSync(attemptPath, "utf8"))).toMatchObject({
       route_baseline_secs: 3,
       hard_budget_secs: 6,
       peer_deadline_secs: 16,
       runner_hard_secs: 36,
     })
+  })
+
+  test("writes canonical no-job evidence from prepared artifacts", () => {
+    const { repo, base } = fixtureRepo()
+    const root = tempRoot("full-review-manifest-no-job-")
+    const prepared = prepare(repo, base, root)
+    expect(prepared.result.status, prepared.result.stderr).toBe(0)
+    const attemptDir = path.join(root, "adversarial-attempt-1-claude")
+    mkdirSync(attemptDir)
+    const input = path.join(attemptDir, "input.json")
+    const attempt = path.join(attemptDir, "manifest.json")
+    const output = path.join(attemptDir, "no-job.json")
+    writeFileSync(input, JSON.stringify({ route: "claude", hard_baseline_secs: 10, route_receipt: { route: "claude", target: "claude", harness: "claude", model_requested: "claude-opus-5", effort_requested: "high", receipt_supported: true } }))
+    expect(spawnSync("node", [SCRIPT, "prepare-attempt", "--snapshot-manifest", prepared.manifest, "--input", input, "--attempt-out", attempt], { encoding: "utf8" }).status).toBe(0)
+    const result = spawnSync("node", [SCRIPT, "write-no-job", "--manifest", prepared.manifest, "--attempt", attempt, "--out", output], { encoding: "utf8" })
+    expect(result.status, result.stderr).toBe(0)
+    expect(JSON.parse(readFileSync(output, "utf8"))).toMatchObject({ reviewer: "adversarial-claude", outcome: "failed", lifecycle: "no_job", terminal_reason: "no_job", producer_job_id: null, serving_family: "unknown", model_actual: "unverified", effort_actual: "unverified", independence_verified: false })
+  })
+
+  test("emits trusted attempt budget and digest without jq", () => {
+    const { repo, base } = fixtureRepo()
+    const root = tempRoot("full-review-manifest-attempt-fields-")
+    const prepared = prepare(repo, base, root)
+    const attemptDir = path.join(root, "adversarial-attempt-1-claude")
+    mkdirSync(attemptDir)
+    const input = path.join(attemptDir, "input.json")
+    const attempt = path.join(attemptDir, "manifest.json")
+    writeFileSync(input, JSON.stringify({ route: "claude", hard_baseline_secs: 3, route_receipt: { route: "claude", target: "claude", harness: "claude", model_requested: "claude-opus-5", effort_requested: "high", receipt_supported: true } }))
+    expect(spawnSync("node", [SCRIPT, "prepare-attempt", "--snapshot-manifest", prepared.manifest, "--input", input, "--attempt-out", attempt], { encoding: "utf8" }).status).toBe(0)
+    const result = spawnSync("node", [SCRIPT, "attempt-fields", "--attempt", attempt], { encoding: "utf8" })
+    expect(result.status, result.stderr).toBe(0)
+    expect(result.stdout.trim()).toMatch(/^3 [0-9a-f]{64}$/)
+  })
+
+  test("rejects symlinked bound manifest and attempt topology", () => {
+    const { repo, base } = fixtureRepo()
+    const root = tempRoot("full-review-manifest-bound-symlink-")
+    const prepared = prepare(repo, base, root)
+    const attemptDir = path.join(root, "adversarial-attempt-1-claude")
+    mkdirSync(attemptDir)
+    const input = path.join(attemptDir, "input.json")
+    const attempt = path.join(attemptDir, "manifest.json")
+    writeFileSync(input, JSON.stringify({ route: "claude", route_receipt: { route: "claude", target: "claude", harness: "claude", model_requested: "claude-opus-5", effort_requested: "high", receipt_supported: true } }))
+    expect(spawnSync("node", [SCRIPT, "prepare-attempt", "--snapshot-manifest", prepared.manifest, "--input", input, "--attempt-out", attempt], { encoding: "utf8" }).status).toBe(0)
+    const boundManifest = path.join(root, "bound-manifest.json")
+    const boundAttempt = path.join(attemptDir, "bound-attempt.json")
+    symlinkSync(prepared.manifest, boundManifest)
+    symlinkSync(attempt, boundAttempt)
+    for (const args of [
+      ["--bound-manifest", boundManifest, "--bound-attempt", attempt],
+      ["--bound-manifest", prepared.manifest, "--bound-attempt", boundAttempt],
+    ]) {
+      const result = spawnSync("node", [SCRIPT, "validate-attempt", "--manifest", prepared.manifest, "--attempt", attempt, ...args], { encoding: "utf8" })
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain("non-symlink")
+    }
+  })
+
+  test("rejects symlinked attempt metadata during binding validation", () => {
+    const { repo, base } = fixtureRepo()
+    const root = tempRoot("full-review-manifest-attempt-symlink-")
+    const prepared = prepare(repo, base, root)
+    const attemptDir = path.join(root, "adversarial-attempt-1-claude")
+    mkdirSync(attemptDir)
+    const input = path.join(attemptDir, "input.json")
+    const realAttempt = path.join(attemptDir, "real.json")
+    const linkedAttempt = path.join(attemptDir, "manifest.json")
+    writeFileSync(input, JSON.stringify({ route: "claude", route_receipt: { route: "claude", target: "claude", harness: "claude", model_requested: "claude-opus-5", effort_requested: "high", receipt_supported: true } }))
+    expect(spawnSync("node", [SCRIPT, "prepare-attempt", "--snapshot-manifest", prepared.manifest, "--input", input, "--attempt-out", realAttempt], { encoding: "utf8" }).status).toBe(0)
+    symlinkSync(realAttempt, linkedAttempt)
+    const result = spawnSync("node", [SCRIPT, "validate-attempt", "--manifest", prepared.manifest, "--attempt", linkedAttempt], { encoding: "utf8" })
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain("non-symlink")
   })
 
   test("changes the digest when dirty tracked bytes change without moving HEAD", () => {

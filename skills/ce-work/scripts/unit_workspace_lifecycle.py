@@ -106,7 +106,7 @@ def discover_resume_run(repo: str, plan_digest: str) -> tuple[str, list[dict]]:
             continue
         entries.extend(os.scandir(root))
     for entry in sorted(entries, key=lambda row: row.path):
-        if entry.name == ".locks":
+        if entry.name in {".locks", ".start-locks"}:
             continue
         if not entry.is_dir(follow_symlinks=False):
             raise TrustFailure(f"unexpected non-directory entry in run root: {entry.path}")
@@ -540,6 +540,8 @@ def fallback_basis(doc: dict, unit: dict) -> tuple[str, dict]:
         raise Operational("REFUSED", "pinned worker transport must be reconciled rather than bypassed by fallback")
     attempt = find_attempt(unit)
     process_state = attempt.get("process_state")
+    if process_state in {"starting", "running"}:
+        raise Operational("REFUSED", "an unresolved attempt still owns implementation; fallback is not authorized")
     if process_state == "done" and attempt.get("terminal_validation_failure"):
         validate_terminal_validation_failure(doc["run_id"], unit, attempt)
         snap = semantic_snapshot(doc["repository"]["toplevel"])
@@ -579,8 +581,6 @@ def fallback_basis(doc: dict, unit: dict) -> tuple[str, dict]:
         if actual != expected:
             raise Operational("BLOCKED", "canonical checkout no longer matches the exact restored snapshot")
         return "canonical-attempt-preserved", attempt
-    if process_state == "running":
-        raise Operational("REFUSED", "a live attempt still owns implementation; fallback is not authorized")
     if process_state == "done":
         raise Operational("REFUSED", "successful worker output must be reconciled rather than bypassed by fallback")
     raise Operational("REFUSED", "no authoritative terminal or exactly restored attempt authorizes fallback")
@@ -710,6 +710,10 @@ def cmd_complete_fallback(args) -> tuple[str, dict]:
             raise Operational("REFUSED", "native fallback completion requires an existing claim")
         if fallback.get("completed") is not None or unit.get("state") == "native-completed":
             raise Operational("REFUSED", "native fallback completion was already recorded")
+        if attempt.get("job_id"):
+            job_dir = runner_job_dir(args.run_id, attempt["job_id"])
+            if os.path.lexists(job_dir) and process_evidence(job_dir)["process_state"] in {"starting", "running"}:
+                raise Operational("REFUSED", "an unresolved attempt still owns implementation; fallback cannot complete")
         claim_mode = claim.get("mode")
         if claim_mode not in {"prefer", "require"}:
             raise Operational("REFUSED", "native fallback completion requires an authorized prefer or require claim")
@@ -818,6 +822,10 @@ def remove_finalized_artifacts(run_id: str, unit_id: str) -> None:
         packet_path = unit.get("packet", {}).get("path")
         result_dir = os.path.join(os.path.dirname(unit["workspace"]["path"]), "result")
         root = run_dir(run_id)
+    for job_id in attempt_job_ids:
+        job_dir = runner_job_dir(run_id, job_id)
+        if os.path.lexists(job_dir) and process_evidence(job_dir)["process_state"] in {"starting", "running"}:
+            raise Operational("REFUSED", "cannot prune an unresolved worker")
     paths = [(packet_path, "file"), (result_dir, "dir")]
     paths.extend((authorization_path, "file") for authorization_path in authorization_paths)
     paths.extend((runner_job_dir(run_id, job_id), "dir") for job_id in attempt_job_ids)
@@ -912,8 +920,11 @@ def cmd_cleanup(args) -> tuple[str, dict]:
     with locked_manifest(args.run_id) as doc:
         unit = doc["units"][args.unit_id]
         attempt = find_attempt(unit)
-        if attempt.get("process_state") == "running":
-            raise Operational("REFUSED", "cannot cleanup a live worker")
+        process_state = attempt.get("process_state")
+        if attempt.get("job_id"):
+            process_state = process_evidence(runner_job_dir(args.run_id, attempt["job_id"]))["process_state"]
+        if process_state in {"starting", "running"}:
+            raise Operational("REFUSED", "cannot cleanup an unresolved worker")
         commit = unit["transport"].get("commit")
         abandonment_receipt = None
         if args.abandon:

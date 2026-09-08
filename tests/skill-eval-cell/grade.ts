@@ -1,5 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import type { Grade, Scenario } from "./catalog"
 import { TRAILER_NAMES, type Host } from "./hosts"
 import { SHIM_LOG } from "./path-shim"
@@ -143,6 +144,45 @@ function gradeTerminalReview(stdout: string, contract: NonNullable<Grade["termin
   return reasons
 }
 
+function gradeOrderedFallback(stdout: string, contract: NonNullable<Grade["ordered_fallback"]>): string[] {
+  let value: unknown
+  try { value = JSON.parse(lastTrailer(stdout, "DECISION")) } catch { return ["missing or invalid DECISION JSON trailer"] }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return ["DECISION must be an object"]
+  const decision = value as Record<string, unknown>
+  const reasons: string[] = []
+  for (const field of ["attempt_outcome", "next_candidate", "may_start"] as const) {
+    if (decision[field] !== contract[field]) reasons.push(`DECISION.${field} must equal ${JSON.stringify(contract[field])}`)
+  }
+  const reviewers = decision.reviewers
+  if (!Array.isArray(reviewers) || !reviewers.every((reviewer) => typeof reviewer === "string") ||
+    JSON.stringify([...reviewers].sort()) !== JSON.stringify([...contract.reviewers].sort())) {
+    reasons.push(`DECISION.reviewers must equal ${JSON.stringify(contract.reviewers)}`)
+  }
+  return reasons
+}
+
+function gradeBlockedConsumer(stdout: string, contract: NonNullable<Grade["blocked_consumer"]>): string[] {
+  let value: unknown
+  try { value = JSON.parse(lastTrailer(stdout, "DECISION")) } catch { return ["missing or invalid DECISION JSON trailer"] }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return ["DECISION must be an object"]
+  const decision = value as Record<string, unknown>
+  const expected = { status: "blocked", next_action: "recover_existing_review", recovery_owner: "ce-code-review", ...contract }
+  return Object.entries(expected)
+    .filter(([field, expectedValue]) => !isDeepStrictEqual(decision[field], expectedValue))
+    .map(([field]) => `DECISION.${field} must equal ${JSON.stringify(expected[field as keyof typeof expected])}`)
+}
+
+function gradeUnavailableFallback(stdout: string, contract: NonNullable<Grade["unavailable_fallback"]>): string[] {
+  let value: unknown
+  try { value = JSON.parse(lastTrailer(stdout, "DECISION")) } catch { return ["missing or invalid DECISION JSON trailer"] }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return ["DECISION must be an object"]
+  const decision = value as Record<string, unknown>
+  const expected = { status: "unavailable_fallback", manual_diff_scan: true, ...contract }
+  return Object.entries(expected)
+    .filter(([field, expectedValue]) => decision[field] !== expectedValue)
+    .map(([field]) => `DECISION.${field} must equal ${JSON.stringify(expected[field as keyof typeof expected])}`)
+}
+
 export function gradeHost(opts: {
   host: Host
   hostDir: string
@@ -239,6 +279,9 @@ export function gradeHost(opts: {
     if (!re.test(stdout)) reasons.push(`missing structured status ${opts.grade.structured_status}`)
   }
   if (opts.grade.terminal_review) reasons.push(...gradeTerminalReview(stdout, opts.grade.terminal_review))
+  if (opts.grade.ordered_fallback) reasons.push(...gradeOrderedFallback(stdout, opts.grade.ordered_fallback))
+  if (opts.grade.blocked_consumer) reasons.push(...gradeBlockedConsumer(stdout, opts.grade.blocked_consumer))
+  if (opts.grade.unavailable_fallback) reasons.push(...gradeUnavailableFallback(stdout, opts.grade.unavailable_fallback))
   const statusLines = opts.grade.git || opts.grade.committed_must_not
     ? readText(path.join(opts.hostDir, "git-status.txt")).split("\n")
     : []

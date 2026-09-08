@@ -4,6 +4,12 @@ Load this reference when `ce-code-review` has finished and **ce-work** (or anoth
 
 `ce-code-review` is invoked here with `mode:agent`, so it is **review-only** in this context — it reports findings and writes artifacts and does not mutate the checkout, commit, push, or file tickets. **The caller owns apply/fix policy.** Standalone review is also report-only unless local apply was explicitly authorized.
 
+## Review lifecycle gate
+
+Before interpreting review status or findings, inspect `review_receipt.cross_model` (also projected in `coverage.cross_model`). `cross_model.status: blocked` with non-empty `unresolved_obligations` is an unresolved review lifecycle, whether the top-level status is `degraded` or `failed`. For markdown output, read the retained `review.json` before accepting its findings.
+
+Stop and report the blocker with the unchanged `run_id`, `artifact_path`, and full `unresolved_obligations`, including the existing `producer_job_id` and `job_dir`. Retain all run artifacts and job directories. Hand recovery back to `ce-code-review` for that existing job through its owning lifecycle protocol; do not start a fresh review, substitute fallback, accept or apply findings, complete residual handling, or ship while the obligation remains unresolved. Empty findings and an unavailable-review skip cannot clear this gate.
+
 ## Consume the completed review (do not re-run it)
 
 This reference loads **after** review has run. In the ce-work shipping flow, step 3a already invoked `ce-code-review`; this apply step **consumes that output** — do not start a second review, which would waste reviewer dispatches and risk overwriting the artifact the Residual Work Gate reconciles.
@@ -13,11 +19,11 @@ Reuse the review output already in hand:
 - Parsed JSON (`status`, `actionable_findings`, `findings`, `artifact_path`, `run_id`) **or** the markdown Actionable Findings summary captured by the caller
 - Run artifact dir: `<artifact-path>/` (`review.json`, per-reviewer JSON for `why_it_matters`)
 
-If `status` is `failed`, stop shipping and surface `reason`. If `degraded`, note partial reviewer coverage before applying anything.
+Only after the Review lifecycle gate clears: if `status` is `failed`, stop shipping and surface `reason`; if `degraded`, note partial reviewer coverage before applying anything.
 
 ### Fallback — invoke `ce-code-review` only for cold callers
 
-Only when the caller reached this file **without** already running review (no review output in hand): invoke `ce-code-review` once, then proceed to apply. Do not invoke when the caller already ran review (e.g., ce-work shipping step 3a).
+Only when the caller reached this file **without** already running review (no review output in hand): invoke `ce-code-review` once, then evaluate the Review lifecycle gate before consuming its output. Do not invoke when the caller already ran review (e.g., ce-work shipping step 3a).
 
 Invoke the skill explicitly — do not treat a casual "review my changes" prompt as a substitute unless the harness routed it to `ce-code-review`.
 

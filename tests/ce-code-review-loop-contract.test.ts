@@ -202,7 +202,7 @@ function loopDigest(fixture: RepoFixture): string {
 
 function loopCrossModel(status = "not_started", fixture?: RepoFixture) {
   if (status === "not_started") return { status, terminal_reason: "not selected" }
-  return {
+  const core = {
     status,
     terminal_reason: status === "complete" ? null : "hard_timeout",
     base_sha: fixture?.baseSha ?? "",
@@ -219,13 +219,12 @@ function loopCrossModel(status = "not_started", fixture?: RepoFixture) {
     model_actual: "claude-opus-5-20260801",
     effort_requested: "high",
     effort_actual: "unverified",
+    producer_job_id: "job-123",
     receipt_supported: true,
     independence_verified: true,
-    manifest_accounting: {
-      directly_investigated: ["history.txt"],
-      insufficient_evidence: [],
-    },
+    manifest_accounting: { directly_investigated: ["history.txt"], insufficient_evidence: [] },
   }
+  return { ...core, attempts: [{ reviewer: "adversarial-claude", outcome: "completed", lifecycle: "started", ...core }], accepted_attempt: 1, accepted_reviewer: "adversarial-claude" }
 }
 
 function validReview(fixture: RepoFixture, overrides: Record<string, any> = {}) {
@@ -490,6 +489,9 @@ describe("ce-code-review-loop contract", () => {
     expect(review).toContain("malformed")
     expect(review).toContain("coverage gap")
     expect(review).toContain("working tree")
+    expect(review).toContain("blocked_lifecycle")
+    expect(review).toContain("unresolved_obligations")
+    expect(review).toMatch(/Non-converged.*without accepting findings, authorizing remediation, or starting another review/)
   })
 
   test("rejects unattributed or changed review-created checkout artifacts", async () => {
@@ -1208,22 +1210,20 @@ describe("loop-state helper", () => {
 
   test("rejects degraded receipts without a required coverage gap", async () => {
     const fixture = await createRepo()
-    const incompletePeer = loopCrossModel("incomplete", fixture)
-    incompletePeer.base_sha = fixture.baseSha
-    incompletePeer.head_sha = fixture.headSha
-    incompletePeer.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
+    const failedAttempt = { ...loopCrossModel("incomplete", fixture).attempts[0], outcome: "failed", serving_family: "unknown", model_actual: "unverified", effort_actual: "unverified", independence_verified: false, terminal_reason: "hard_timeout", manifest_accounting: { directly_investigated: [], insufficient_evidence: [] } }
+    const incompletePeer = { ...failedAttempt, attempts: [failedAttempt], accepted_attempt: null, accepted_reviewer: "adversarial-reviewer" }
     const files = await writeValidationFiles(fixture, validReview(fixture, {
       status: "degraded",
       coverage: { cross_model: incompletePeer },
       review_receipt: {
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
-        failed_reviewers: [{ reviewer: "adversarial-openai", reason: "unavailable", required: false }],
+        failed_reviewers: [],
         terminal_status: "degraded",
         cross_model: incompletePeer,
       },
-      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      reviewers: ["correctness", "adversarial"],
     }))
 
     for (const command of ["validate-review", "validate-final"]) {
@@ -1310,18 +1310,16 @@ describe("loop-state helper", () => {
     }
 
     const optionalFailure = await createRepo()
-    const optionalPeer = loopCrossModel("incomplete", optionalFailure)
-    optionalPeer.base_sha = optionalFailure.baseSha
-    optionalPeer.head_sha = optionalFailure.headSha
-    optionalPeer.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
+    const optionalAttempt = { ...loopCrossModel("incomplete", optionalFailure).attempts[0], outcome: "failed", serving_family: "unknown", model_actual: "unverified", effort_actual: "unverified", independence_verified: false, terminal_reason: "hard_timeout", manifest_accounting: { directly_investigated: [], insufficient_evidence: [] } }
+    const optionalPeer = { ...optionalAttempt, attempts: [optionalAttempt], accepted_attempt: null, accepted_reviewer: "adversarial-reviewer" }
     const optionalFailureFiles = await writeValidationFiles(optionalFailure, validReview(optionalFailure, {
-      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      reviewers: ["correctness", "adversarial"],
       coverage: { cross_model: optionalPeer },
       review_receipt: {
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
-        failed_reviewers: [{ reviewer: "adversarial-openai", reason: "unavailable", required: false }],
+        failed_reviewers: [],
         cross_model: optionalPeer,
       },
     }))
@@ -1397,7 +1395,7 @@ describe("loop-state helper", () => {
     const manifestPath = path.join(runRoot, "manifest.json")
     const snapshotPath = path.join(runRoot, "snapshot")
     const diffPath = path.join(runRoot, "review.diff")
-    await writeFile(input, JSON.stringify({ version: 1, intent: "Validate loop digest parity.", base_ref: fixture.baseSha, route: "claude", hard_baseline_secs: 1200, capture_timeout_secs: 30 }))
+    await writeFile(input, JSON.stringify({ version: 2, intent: "Validate loop digest parity.", base_ref: fixture.baseSha, capture_timeout_secs: 30 }))
     const prepared = await run(["node", manifestHelperPath, "prepare", "--repo", fixture.repo, "--input", input, "--manifest-out", manifestPath, "--snapshot-out", snapshotPath, "--diff-out", diffPath], fixture.repo)
     expect(prepared.code, prepared.stderr).toBe(0)
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"))
@@ -1466,6 +1464,176 @@ describe("loop-state helper", () => {
           cross_model: crossModel,
         },
       })
+      const files = await writeValidationFiles(fixture, review)
+      expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("malformed")
+    }
+  })
+  test("accepts ordered external fallback and all-failed local fallback", async () => {
+    for (const allFailed of [false, true]) {
+      const fixture = await createRepo()
+      const claude = { ...loopCrossModel("incomplete", fixture).attempts[0], outcome: "failed", serving_family: "unknown", model_actual: "unverified", effort_actual: "unverified", independence_verified: false, terminal_reason: "hard_timeout", manifest_accounting: { directly_investigated: [], insufficient_evidence: [] } }
+      const grokCore = { ...loopCrossModel(allFailed ? "incomplete" : "complete", fixture).attempts[0], reviewer: "adversarial-grok", outcome: allFailed ? "failed" : "completed", route: "grok-cli", target: "grok", harness: "grok", producer_job_id: "job-456", serving_family: allFailed ? "unknown" : "grok", model_requested: "grok-4", model_actual: allFailed ? "unverified" : "grok-4", effort_actual: "unverified", independence_verified: !allFailed, manifest_accounting: allFailed ? { directly_investigated: [], insufficient_evidence: [] } : { directly_investigated: ["history.txt"], insufficient_evidence: [] } }
+      const crossModel = { ...grokCore, attempts: [claude, grokCore], accepted_attempt: allFailed ? null : 2, accepted_reviewer: allFailed ? "adversarial-reviewer" : "adversarial-grok" }
+      const accepted = allFailed ? "adversarial-reviewer" : "adversarial-grok"
+      const review = validReview(fixture, { reviewers: ["correctness", allFailed ? "adversarial" : "adversarial-grok"], coverage: { cross_model: crossModel }, review_receipt: { selected_reviewers: ["correctness-reviewer", accepted], required_reviewers: ["correctness-reviewer", ...(allFailed ? ["adversarial-reviewer"] : [])], completed_reviewers: ["correctness-reviewer", accepted], failed_reviewers: [], cross_model: crossModel } })
+      const files = await writeValidationFiles(fixture, review)
+      expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("valid")
+    }
+  })
+
+  test("accepts a no-job route before the completed external attempt", async () => {
+    const fixture = await createRepo()
+    const noJob = { ...loopCrossModel("incomplete", fixture).attempts[0], outcome: "failed", lifecycle: "no_job", terminal_reason: "no_job", producer_job_id: null, serving_family: "unknown", model_actual: "unverified", effort_actual: "unverified", independence_verified: false, manifest_accounting: { directly_investigated: [], insufficient_evidence: [] } }
+    const completed = { ...loopCrossModel("complete", fixture).attempts[0], reviewer: "adversarial-grok", route: "grok-cli", target: "grok", harness: "grok", producer_job_id: "job-456", serving_family: "grok", model_requested: "grok-4", model_actual: "grok-4" }
+    const crossModel = { ...completed, attempts: [noJob, completed], accepted_attempt: 2, accepted_reviewer: "adversarial-grok" }
+    const review = validReview(fixture, { reviewers: ["correctness", "adversarial-grok"], coverage: { cross_model: crossModel }, review_receipt: { selected_reviewers: ["correctness-reviewer", "adversarial-grok"], required_reviewers: ["correctness-reviewer"], completed_reviewers: ["correctness-reviewer", "adversarial-grok"], failed_reviewers: [], cross_model: crossModel } })
+    const files = await writeValidationFiles(fixture, review)
+    expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("valid")
+  })
+
+  test("rejects unverified started cross-model job identity", async () => {
+    const fixture = await createRepo()
+    const completed = loopCrossModel("complete", fixture)
+    const review = validReview(fixture, {
+      coverage: { cross_model: completed },
+      review_receipt: {
+        cross_model: completed,
+        selected_reviewers: ["correctness-reviewer", "adversarial-claude"],
+        completed_reviewers: ["correctness-reviewer", "adversarial-claude"],
+      },
+    })
+    const files = await writeValidationFiles(fixture, review)
+    expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("valid")
+    completed.producer_job_id = "unverified"
+    completed.attempts[0].producer_job_id = "unverified"
+    await writeFile(files.reviewPath, JSON.stringify(review))
+    expect(await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({ status: "malformed", reason: "review_shape" })
+  })
+
+  test("rejects cross-model lifecycle and route identity contradictions", async () => {
+    const fixture = await createRepo()
+    const completed = loopCrossModel("complete", fixture)
+    const baseline = validReview(fixture, {
+      coverage: { cross_model: completed },
+      review_receipt: {
+        cross_model: completed,
+        selected_reviewers: ["correctness-reviewer", "adversarial-claude"],
+        completed_reviewers: ["correctness-reviewer", "adversarial-claude"],
+      },
+    })
+    const baselineFiles = await writeValidationFiles(fixture, baseline)
+    expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", baselineFiles.expectedPath, "--review", baselineFiles.reviewPath)).status).toBe("valid")
+    const attempt = completed.attempts[0]
+    for (const invalidAttempt of [
+      { ...attempt, lifecycle: "no_job" },
+      { ...attempt, lifecycle: "started", producer_job_id: null },
+      { ...attempt, target: "grok" },
+      { ...attempt, harness: "cursor-agent" },
+    ]) {
+      const crossModel = { ...invalidAttempt, attempts: [invalidAttempt], accepted_attempt: 1, accepted_reviewer: invalidAttempt.reviewer }
+      const review = { ...baseline, coverage: { cross_model: crossModel }, review_receipt: { ...baseline.review_receipt, cross_model: crossModel } }
+      const files = await writeValidationFiles(fixture, review)
+      expect(await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({ status: "malformed", reason: "review_shape" })
+    }
+  })
+
+  test("rejects nested not_started attempts with structured review_shape results", async () => {
+    const fixture = await createRepo()
+    const completed = loopCrossModel("complete", fixture)
+    const review = validReview(fixture, {
+      coverage: { cross_model: completed },
+      review_receipt: {
+        cross_model: completed,
+        selected_reviewers: ["correctness-reviewer", "adversarial-claude"],
+        completed_reviewers: ["correctness-reviewer", "adversarial-claude"],
+      },
+    })
+    const files = await writeValidationFiles(fixture, review)
+    for (const command of ["validate-review", "validate-final"]) {
+      expect((await helper(fixture.repo, command, "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("valid")
+    }
+    const attempt = review.review_receipt.cross_model.attempts[0]
+    attempt.status = "not_started"
+    attempt.terminal_reason = "not selected"
+    delete attempt.manifest_accounting
+    await writeFile(files.reviewPath, JSON.stringify(review))
+    for (const command of ["validate-review", "validate-final"]) {
+      expect(await helper(fixture.repo, command, "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({ status: "malformed", reason: "review_shape" })
+    }
+  })
+
+  test("rejects malformed blocked paths with structured review_shape results", async () => {
+    const fixture = await createRepo()
+    const review = validReview(fixture, {
+      status: "degraded",
+      verdict: "Not ready",
+      artifact_path: path.join(fileTempRoot, "blocked-review"),
+      review_receipt: { terminal_status: "degraded" },
+    })
+    const crossModel = {
+      status: "blocked",
+      terminal_reason: null,
+      base_sha: fixture.baseSha,
+      head_sha: fixture.headSha,
+      branch: "main",
+      full_change_digest: review.review_receipt.full_change_digest,
+      attempts: [],
+      accepted_attempt: null,
+      accepted_reviewer: null,
+      unresolved_obligations: [{
+        reviewer: "adversarial-claude",
+        attempt_number: 1,
+        attempt_path: path.join(review.artifact_path, "adversarial-attempt-1-claude", "manifest.json"),
+        attempt_sha256: "a".repeat(64),
+        route: "claude",
+        target: "claude",
+        harness: "claude",
+        hard_budget_secs: 1200,
+        model_requested: "claude-opus-5",
+        effort_requested: "high",
+        receipt_supported: true,
+        producer_job_id: "job-123",
+        run_id: review.run_id,
+        job_dir: path.join(fileTempRoot, "ce-code-review", review.run_id, "jobs", "job-123"),
+        state: "running",
+      }],
+    }
+    review.review_receipt.cross_model = crossModel
+    review.coverage.cross_model = crossModel
+    const files = await writeValidationFiles(fixture, review)
+    for (const command of ["validate-review", "validate-final"]) {
+      expect(await helper(fixture.repo, command, "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({
+        status: "blocked_lifecycle",
+        terminal_status: "degraded",
+        artifact_path: review.artifact_path,
+        run_id: review.run_id,
+        unresolved_obligations: crossModel.unresolved_obligations,
+      })
+    }
+    for (const field of ["artifact_path", "attempt_path", "job_dir"]) {
+      for (const value of [42, {}, [], null, undefined]) {
+        const malformed = structuredClone(review)
+        const record: Record<string, any> = field === "artifact_path" ? malformed : malformed.review_receipt.cross_model.unresolved_obligations[0]
+        record[field] = value
+        await writeFile(files.reviewPath, JSON.stringify(malformed))
+        for (const command of ["validate-review", "validate-final"]) {
+          expect(await helper(fixture.repo, command, "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).toMatchObject({ status: "malformed", reason: "review_shape" })
+        }
+      }
+    }
+  })
+
+  test("rejects duplicate, misordered, and mismatched accepted external attempts", async () => {
+    const fixture = await createRepo()
+    const completed = loopCrossModel("complete", fixture)
+    const attempt = completed.attempts[0]
+    for (const crossModel of [
+      { ...completed, attempts: [attempt, attempt] },
+      { ...completed, attempts: [attempt, { ...attempt, reviewer: "adversarial-grok", target: "grok", route: "grok-cli", harness: "grok", serving_family: "grok", producer_job_id: "job-456", outcome: "failed" }] },
+      { ...completed, accepted_attempt: null, accepted_reviewer: "adversarial-grok" },
+      { ...completed, status: "complete", terminal_reason: null, attempts: [{ ...attempt, outcome: "failed" }], accepted_attempt: null, accepted_reviewer: "adversarial-reviewer" },
+    ]) {
+      const review = validReview(fixture, { reviewers: ["correctness", "adversarial-claude"], coverage: { cross_model: crossModel }, review_receipt: { selected_reviewers: ["correctness-reviewer", "adversarial-claude"], required_reviewers: ["correctness-reviewer"], completed_reviewers: ["correctness-reviewer", "adversarial-claude"], failed_reviewers: [], cross_model: crossModel } })
       const files = await writeValidationFiles(fixture, review)
       expect((await helper(fixture.repo, "validate-review", "--repo", fixture.repo, "--expected", files.expectedPath, "--review", files.reviewPath)).status).toBe("malformed")
     }

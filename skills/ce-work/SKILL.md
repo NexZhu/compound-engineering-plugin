@@ -47,7 +47,7 @@ The kernel's write gate remains active: every implementation commit is path-limi
 
 After tasks and local verification complete, standalone mode must read `references/shipping-workflow.md` before quality checks or delivery. It owns simplify, review receipts and fallback mechanics, residuals, final validation, and delivery.
 
-**Code-review completion gate (standalone only).** The run is **not done** and must not call a commit or shipping skill, or report ship-complete, until `shipping-workflow.md` records either an actual completed `ce-code-review` receipt or one of its exact authorized skip states. Never substitute mental self-review or already-applied findings. This gate does not apply in Return-to-Caller Mode.
+**Code-review completion gate (standalone only).** The run is **not done** and must not call a commit or shipping skill, or report ship-complete, until `references/shipping-workflow.md` records either an actual completed `ce-code-review` receipt or one of its exact authorized skip states. An unresolved review lifecycle blocks both paths and retains the existing run for recovery; the shipping owner applies that gate before fallback or findings handling. Never substitute mental self-review or already-applied findings. This gate does not apply in Return-to-Caller Mode.
 
 ## Return-to-Caller Mode
 

@@ -31,8 +31,8 @@ Keep these deterministic rather than substituting them for the live navigation s
 4. The immutable manifest covers committed, staged, and unstaged tracked changes, while the snapshot exposes related unchanged tracked files.
 5. The peer's wrapper schema carries the findings object and `manifest_accounting`; only terminal validated output folds in.
 6. The route-resolved budget starts from that route's baseline, scales by the larger file/token ratio, caps at 2400 seconds, and produces worker/orchestrator/runner windows of budget, budget + 10, and budget + 30.
-7. Exact provider overload 529 may retry once on the same route, model, snapshot, and remaining original deadline. No result, timeout, malformed output, identity mismatch, or incomplete accounting starts a narrowed external scope.
-8. Any started peer with no usable terminal review remains optional failed evidence and restores the required local `adversarial-reviewer`.
+7. Exact provider overload 529 may retry once on the same route, model, snapshot, and remaining original deadline. Other no-review outcomes advance to the next bound sanctioned candidate without narrowing or recapturing the immutable snapshot.
+8. Failed external transports remain ordered attempt evidence only. Stop on the first usable peer review; restore the required local `adversarial-reviewer` whenever external traversal ends without one.
 9. Explicit insufficient-evidence accounting preserves supported findings with incomplete coverage. Missing, duplicate, or non-derivable accounting contributes nothing.
 10. Empty findings means no additional issues only when immutable identity matches and accounting is complete.
 

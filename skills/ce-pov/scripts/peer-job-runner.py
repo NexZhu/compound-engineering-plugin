@@ -10,7 +10,8 @@ lives on disk:
           session (double fork with os.setsid between the forks), print ONLY
           the job id, return fast. The detached process supervises the worker
           and writes ONE atomic terminal record. Also sweeps sibling run roots
-          older than 24 hours (best-effort, owner-checked).
+          older than 24 hours only when every remaining job is terminal
+          (best-effort, owner-checked); unresolved or unreadable runs remain.
   status  print each job's state word without blocking.
   wait    bounded poll (~1s cadence, never longer than --max-secs) that
           returns early once every watched job has settled.
@@ -24,6 +25,8 @@ Job directory (durable state, the source of truth):
   <root>/<skill>/<run-id>/jobs/<job-id>/
     meta.json   identity: skill, run id, label, input digest, start time,
                 worker argv, result path (written at start, before detach)
+    .launch-attempted  durable reservation written before either detach path;
+                without pid/status this is unresolved, never a reusable start
     pid         supervisor pid + worker pid (written by the supervisor before
                 start returns; its presence marks "detached"). Two fields are
                 platform-conditional, so consumers must use .get(): POSIX adds
@@ -35,6 +38,8 @@ Job directory (durable state, the source of truth):
                 done | failed | timeout | died-without-result
 
 States reported by status/wait:
+  starting             detach may have begun; retain the job until pid/status
+                       publication, and never relaunch its input digest
   running              detached, no terminal record yet
   done                 worker exited 0 (and, when --result-path was declared,
                        the result file exists non-empty)
@@ -110,14 +115,16 @@ POSIX path is behaviorally unchanged:
   ownership st_uid == geteuid becomes: the object's owner SID is one this token
             creates objects as (user or default-owner SID), checked on the opened
             handle (GetSecurityInfo) exactly like the POSIX fstat-by-fd check.
-  privacy   0700/0600 modes become a hardened ACL (icacls: break inheritance,
-            grant only the user + SYSTEM + Administrators — the root-equivalents).
+  privacy   0700/0600 modes become a protected DACL replaced in one Win32 call,
+            granting only the user + SYSTEM + Administrators.
   jobs root defaults under %LOCALAPPDATA%\\compound-engineering-jobs (then the
             user temp dir), owner-private, since there is no shared /tmp.
 
 Pure stdlib. No third-party dependencies.
 """
+import atexit
 import argparse
+import errno
 import hashlib
 import glob
 import json
@@ -143,6 +150,8 @@ def _is_safe_token(value: str) -> bool:
 
 TERMINAL_STATES = ("done", "failed", "timeout", "died-without-result")
 IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
 _uid_getter = getattr(os, "geteuid", None) or getattr(os, "getuid", None)
 _EFFECTIVE_UID = _uid_getter() if _uid_getter is not None else None
 if IS_WINDOWS:
@@ -172,10 +181,12 @@ EXIT_CODES_DOC = """\
 exit codes:
   0  the command itself succeeded. For status/wait this means the query ran;
      it says nothing about job outcomes — parse stdout (or --json) for states.
-     For `result` it means a done job's artifact (or a --path file) was emitted;
+     For `result` it means a done artifact, --path sidecar, or --terminal failure
+     evidence was emitted;
      for reap it includes the safe no-op on an already-terminal job.
   1  runtime error (preflight failure, unknown job, detach failure)
-  2  usage error; for `result`: the job is still running
+  2  usage error; for `result`: still starting/running; for `reap`: unresolved
+     launch with no pid, which must be retained rather than classified or deleted
   3  for `result`: job settled but not done (failed / timeout /
      died-without-result / never-started), or the result file is missing
   4  ownership check failed (job state or result not owned by the current
@@ -333,6 +344,9 @@ if IS_WINDOWS:
 
     _SE_FILE_OBJECT = 1
     _OWNER_SECURITY_INFORMATION = 0x00000001
+    _DACL_SECURITY_INFORMATION = 0x00000004
+    _PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+    _SDDL_REVISION_1 = 1
     _TOKEN_QUERY = 0x0008
     _TOKEN_USER_CLASS = 1
     _TOKEN_OWNER_CLASS = 4
@@ -345,15 +359,6 @@ if IS_WINDOWS:
     # desktop. Applied to the worker and to every helper tool we shell out to.
     _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
-    def _win_tool(name: str) -> str:
-        """Absolute path to a System32 tool. CreateProcess searches the
-        application and current directories before System32, so invoking
-        `icacls`/`taskkill` by bare name from an untrusted CWD is a binary-
-        hijack surface. Falls back to the bare name only if System32 is
-        unresolvable, which is strictly better than never running."""
-        root = os.environ.get("SystemRoot") or r"C:\Windows"
-        candidate = os.path.join(root, "System32", name + ".exe")
-        return candidate if os.path.isfile(candidate) else name
 
     _advapi32.ConvertSidToStringSidW.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_wchar_p)]
@@ -375,6 +380,37 @@ if IS_WINDOWS:
         ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p,
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     _advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    _advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    _advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    _advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    _advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    _advapi32.SetSecurityInfo.restype = wintypes.DWORD
+    _advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    _advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    _advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    _advapi32.GetAce.restype = wintypes.BOOL
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.OpenProcess.argtypes = [
         wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -628,36 +664,91 @@ if IS_WINDOWS:
     def _win_owns_handle(handle: int) -> bool:
         return _win_owner_sid_from_handle(handle) in _win_identity_sids()
 
-    def _win_run_quiet(cmd) -> bool:
-        """Fire-and-forget a Windows tool (icacls/taskkill): output suppressed,
-        exit status returned but never raised. check=False suppresses a NONZERO
-        exit, NOT a missing executable -- Popen still raises FileNotFoundError
-        when the tool is absent from PATH, which would otherwise escape the
-        supervisor's teardown and turn an already-classified `done` job into
-        `failed`. Returns True only when the tool ran and exited 0."""
-        try:
-            return subprocess.run(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                check=False, creationflags=_WIN_NO_WINDOW).returncode == 0
-        except OSError:
-            return False
 
-    def _win_harden_acl(path: str) -> None:
-        """Break inheritance and grant only the current user plus the
-        root-equivalents (SYSTEM, Administrators), so no world/Users grant
-        survives -- the 0700 analog. Best-effort: the owner check and the
-        O_EXCL/O_CREAT claim remain the hard gates if icacls is unavailable."""
+    def _win_harden_acl(path: str, handle=None) -> bool:
+        """Replace the complete DACL in one update; verify handle-based updates."""
         sids = _win_identity_sids()
         if not sids:
             return False
-        inherit = "(OI)(CI)" if os.path.isdir(path) else ""
-        # Grant EVERY identity SID, not an arbitrary one from the set: an
-        # elevated token carries two (user + default owner), and picking one
-        # nondeterministically could grant the wrong principal.
-        grants = []
-        for sid in sorted(sids) + ["S-1-5-18", "S-1-5-32-544"]:
-            grants += ["/grant:r", f"*{sid}:{inherit}F"]
-        return _win_run_quiet([_win_tool("icacls"), path, "/inheritance:r"] + grants)
+        inherit = "OICI" if handle is None and os.path.isdir(path) else ""
+        dacl = "D:P" + "".join(
+            f"(A;{inherit};FA;;;{sid})"
+            for sid in sorted(set(sids) | {"S-1-5-18", "S-1-5-32-544"})
+        )
+        descriptor = ctypes.c_void_p()
+        if not _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            dacl, _SDDL_REVISION_1, ctypes.byref(descriptor), None
+        ):
+            return False
+        try:
+            present = wintypes.BOOL()
+            defaulted = wintypes.BOOL()
+            acl = ctypes.c_void_p()
+            if not _advapi32.GetSecurityDescriptorDacl(
+                descriptor, ctypes.byref(present), ctypes.byref(acl),
+                ctypes.byref(defaulted),
+            ) or not present.value or not acl.value:
+                return False
+            setter = _advapi32.SetNamedSecurityInfoW if handle is None else _advapi32.SetSecurityInfo
+            target = path if handle is None else wintypes.HANDLE(handle)
+            if setter(
+                target, _SE_FILE_OBJECT,
+                _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, acl, None,
+            ) != 0:
+                return False
+            return handle is None or _win_private_handle_acl(handle)
+        finally:
+            _kernel32.LocalFree(ctypes.cast(descriptor, wintypes.HGLOBAL))
+
+    def _win_private_handle_acl(handle: int) -> bool:
+        """Require a protected, non-null DACL granting only the allowed SIDs."""
+        descriptor = ctypes.c_void_p()
+        acl = ctypes.c_void_p()
+        error = _advapi32.GetSecurityInfo(
+            wintypes.HANDLE(handle), _SE_FILE_OBJECT, _DACL_SECURITY_INFORMATION,
+            None, None, ctypes.byref(acl), None, ctypes.byref(descriptor),
+        )
+        if error:
+            return False
+        try:
+            control = wintypes.WORD()
+            revision = wintypes.DWORD()
+            if not acl.value or not _advapi32.GetSecurityDescriptorControl(
+                descriptor, ctypes.byref(control), ctypes.byref(revision)
+            ) or not control.value & 0x1000:  # SE_DACL_PROTECTED
+                return False
+            allowed = set(_win_identity_sids()) | {"S-1-5-18", "S-1-5-32-544"}
+            observed = set()
+            count = ctypes.c_ushort.from_address(acl.value + 4).value  # ACL.AceCount
+            for index in range(count):
+                ace = ctypes.c_void_p()
+                if not _advapi32.GetAce(acl, index, ctypes.byref(ace)):
+                    return False
+                header = ctypes.string_at(ace, 4)
+                if header[0] != 0 or header[1] != 0:  # explicit ACCESS_ALLOWED_ACE
+                    return False
+                if ctypes.c_uint32.from_address(ace.value + 4).value != 0x1F01FF:
+                    return False  # FILE_ALL_ACCESS
+                sid = _win_sid_to_string(ctypes.c_void_p(ace.value + 8))
+                if sid not in allowed:
+                    return False
+                observed.add(sid)
+            return observed == allowed
+        finally:
+            _kernel32.LocalFree(ctypes.cast(descriptor, wintypes.HGLOBAL))
+
+    def _win_open_start_lock(path: str) -> int:
+        handle = _kernel32.CreateFileW(
+            path, 0xC0060000, 0x3, None, 4, 0x00200000, None,
+        )  # read/write + ACL access; share read/write, never delete; no reparse traversal
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDWR | O_BINARY)
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
 
     def _win_pid_alive(pid: int) -> bool:
         handle = _kernel32.OpenProcess(
@@ -744,9 +835,8 @@ def ensure_owned_dirs(base: str, path: str) -> None:
         created_base = False
     _check_owned_dir(cur)
     if IS_WINDOWS:
-        # `icacls /inheritance:r` is destructive and irreversible in a way
-        # POSIX's chmod 0700 is not: it permanently drops inherited ACEs. So
-        # only re-ACL a root this runner owns -- one we just created, or the
+        # Replacing a DACL permanently drops old ACEs. Only re-ACL a root
+        # this runner owns -- one we just created, or the
         # managed default (repairing a default left non-private, which is what
         # the POSIX unconditional chmod is for). A pre-existing user-supplied
         # CE_PEER_JOBS_ROOT keeps its ACLs and rests on the owner check.
@@ -758,9 +848,8 @@ def ensure_owned_dirs(base: str, path: str) -> None:
             # Never proceed as if hardened: an unverified root is the one case
             # where the privacy half of the model would silently be missing.
             raise RunnerError(
-                f"{cur}: could not harden the jobs-root ACL (icacls failed or "
-                "is unavailable); refusing to use a root whose privacy is "
-                "unverified"
+                f"{cur}: could not harden the jobs-root ACL; "
+                "refusing to use a root whose privacy is unverified"
             )
     else:
         os.chmod(cur, 0o700)
@@ -911,6 +1000,8 @@ def job_state(job_dir: str) -> str:
         return "unreadable"
     if os.path.lexists(os.path.join(job_dir, "pid")):
         return "running"
+    if os.path.lexists(os.path.join(job_dir, ".launch-attempted")):
+        return "starting"
     return "never-started"
 
 
@@ -1627,7 +1718,7 @@ def supervise(job_dir: str, argv, result_path, conf: dict, ack_fd: int) -> None:
     write_terminal(job_dir, state, reason)
 
 
-def detach_supervisor(job_dir: str, argv, result_path, conf: dict) -> bool:
+def detach_supervisor(job_dir: str, argv, result_path, conf: dict, start_lock_fd=None) -> bool:
     """setsid double-fork. The grandchild (new session, stdio on /dev/null,
     reparented to init) runs the supervisor; the parent returns once the
     supervisor acks that the pid file exists."""
@@ -1636,9 +1727,17 @@ def detach_supervisor(job_dir: str, argv, result_path, conf: dict) -> bool:
     sys.stdout.flush()
     sys.stderr.flush()
     read_fd, write_fd = os.pipe()
-    pid1 = os.fork()
+    try:
+        pid1 = os.fork()
+    except OSError as exc:
+        os.close(read_fd)
+        os.close(write_fd)
+        write_terminal(job_dir, "failed", f"could not launch supervisor: {exc}")
+        return True
     if pid1 == 0:
         os.close(read_fd)
+        if start_lock_fd is not None:
+            os.close(start_lock_fd)
         os.setsid()
         if os.fork() > 0:
             os._exit(0)
@@ -1705,7 +1804,8 @@ def detach_supervisor_windows(job_dir: str, argv, result_path, conf: dict) -> bo
             except OSError:
                 proc = None
         if proc is None:
-            return False
+            write_terminal(job_dir, "failed", "could not launch Windows supervisor")
+            return True
     finally:
         os.close(devnull)
 
@@ -1777,8 +1877,9 @@ def _win_supervise_from_spec(job_dir: str) -> int:
 # --- subcommands ---------------------------------------------------------------
 
 def sweep_stale_runs(skill_dir: str, keep: str) -> None:
-    """Best-effort retention (R14): remove sibling run roots older than 24h.
-    Owner-checked via lstat; never raises, never touches the current run."""
+    """Remove aged sibling runs only with settled lifecycle evidence.
+    Share the run lock with starts so discovery and deletion cannot erase a
+    concurrently created reservation. Unreadable or unresolved runs stay put."""
     try:
         entries = list(os.scandir(skill_dir))
     except OSError:
@@ -1787,7 +1888,7 @@ def sweep_stale_runs(skill_dir: str, keep: str) -> None:
     euid = _euid()
     keep_abs = os.path.abspath(keep)
     for entry in entries:
-        if os.path.abspath(entry.path) == keep_abs:
+        if entry.name == ".start-locks" or os.path.abspath(entry.path) == keep_abs:
             continue
         try:
             st = entry.stat(follow_symlinks=False)
@@ -1805,7 +1906,27 @@ def sweep_stale_runs(skill_dir: str, keep: str) -> None:
             continue
         if now - st.st_mtime <= SWEEP_AGE_SECS:
             continue
-        shutil.rmtree(entry.path, ignore_errors=True)
+        run_lock = None
+        try:
+            run_lock = acquire_start_lock(
+                skill_dir, argparse.Namespace(label="run", input_digest=entry.name))
+            _check_owned_dir(entry.path)
+            if now - os.stat(entry.path, follow_symlinks=False).st_mtime <= SWEEP_AGE_SECS:
+                continue
+            jobs_root = os.path.join(entry.path, "jobs")
+            _check_owned_dir(jobs_root)
+            with os.scandir(jobs_root) as jobs:
+                settled = all(
+                    job_state(job.path) in TERMINAL_STATES
+                    for job in jobs if job.name != ".start-locks")
+            if settled:
+                shutil.rmtree(entry.path)
+        except (OSError, RunnerError):
+            # Missing or unreadable evidence never authorizes deletion.
+            continue
+        finally:
+            if run_lock is not None:
+                release_start_lock(run_lock)
 
 
 def _require_detach_support() -> None:
@@ -1827,6 +1948,169 @@ def _require_detach_support() -> None:
         )
 
 
+def matching_job_id(jobs_root: str, args):
+    """Return the existing job for one prepared attempt, if any.
+
+    The digest is the caller's immutable attempt identity. Label and run root
+    keep unrelated consumers from colliding on the same digest.
+    """
+    if not args.input_digest:
+        return None
+    try:
+        entries = list(os.scandir(jobs_root))
+    except OSError as exc:
+        raise RunnerError(f"cannot inspect existing jobs: {exc}") from exc
+    matches = []
+    for entry in entries:
+        if entry.name == ".start-locks":
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            _check_owned_dir(entry.path)
+            state = job_state(entry.path)
+            reserved = (state in TERMINAL_STATES or any(
+                os.path.lexists(os.path.join(entry.path, name))
+                for name in (".launch-attempted", "pid")))
+            if not reserved:
+                # Preflight tombstones have never reserved an execution.
+                continue
+            meta = json.loads(read_owned(os.path.join(entry.path, "meta.json"), META_READ_CAP))
+            if (not isinstance(meta, dict) or meta.get("job_id") != entry.name
+                    or "input_digest" not in meta or "label" not in meta
+                    or not isinstance(meta["input_digest"], (str, type(None)))
+                    or not isinstance(meta["label"], (str, type(None)))):
+                raise ValueError("invalid attempt identity")
+        except (OSError, Unreadable, ValueError) as exc:
+            raise RunnerError(f"cannot identify existing job at {entry.path}: {exc}") from exc
+        if meta["input_digest"] == args.input_digest and meta["label"] == args.label:
+            matches.append(meta["job_id"])
+    if len(matches) > 1:
+        raise RunnerError("multiple jobs exist for the same input digest and label")
+    return matches[0] if matches else None
+
+def acquire_start_lock(jobs_root: str, args):
+    """Serialize one digest-bound attempt or run maintenance boundary."""
+    if not args.input_digest:
+        return None
+    locks_root = os.path.join(jobs_root, ".start-locks")
+    ensure_owned_dirs(jobs_root, locks_root)
+    if IS_WINDOWS and not _win_harden_acl(locks_root):
+        raise RunnerError("could not harden start lock directory ACL")
+    key = hashlib.sha256(f"{args.label or ''}\0{args.input_digest}".encode()).hexdigest()
+    lock_path = os.path.join(locks_root, key)
+    fd = (_win_open_start_lock(lock_path) if IS_WINDOWS else
+          os.open(lock_path, os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_BINARY, 0o600))
+    try:
+        os.set_inheritable(fd, False)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RunnerError("start lock is not a regular file")
+        if IS_WINDOWS:
+            if not _win_owns_handle(msvcrt.get_osfhandle(fd)):
+                raise RunnerError("start lock is not owned by the current user")
+            if not _win_harden_acl(lock_path, handle=msvcrt.get_osfhandle(fd)):
+                raise RunnerError("could not harden start lock ACL")
+            # No-delete sharing keeps this path stable; ACL verification and
+            # locking use the same held handle, so no path-stat check is needed.
+        else:
+            if _EFFECTIVE_UID is not None and st.st_uid != _EFFECTIVE_UID:
+                raise RunnerError("start lock is not owned by the current user")
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                raise RunnerError("start lock permissions must be 0600")
+        if os.get_inheritable(fd):
+            raise RunnerError("start lock descriptor must not be inheritable")
+        os.lseek(fd, 0, os.SEEK_SET)
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                if IS_WINDOWS:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise RunnerError("timed out waiting for an identical start to finish")
+                time.sleep(0.05)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def release_start_lock(fd: int) -> None:
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if IS_WINDOWS:
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+
+def acquire_run_namespace(args, skill_dir: str):
+    """Fence default-root selection before inspecting or claiming a run.
+
+    The fallback is the stable coordination namespace for a fixed TMPDIR, even
+    when primary availability differs between simultaneous invocations. Explicit
+    overrides have only one candidate and keep their isolated local locks.
+    """
+    roots = candidate_skill_runs_roots(args.skill) if args.input_digest else [skill_dir]
+    unique_roots = {}
+    for root in roots:
+        unique_roots.setdefault(os.path.realpath(root), root)
+    roots = list(unique_roots.values())
+    coordination_lock = None
+    run_locks = []
+    try:
+        if len(roots) > 1:
+            coordination_root = os.path.join(_fallback_root(), args.skill)
+            ensure_owned_dirs(os.path.dirname(coordination_root), coordination_root)
+            # Separate key from maintenance: never reenter the fallback run lock.
+            coordination_lock = acquire_start_lock(
+                coordination_root, argparse.Namespace(label="cross-root-run", input_digest=args.run_id))
+        # Lock order: coordination, candidate run locks (primary then fallback),
+        # selected digest. Sweepers take just one run lock, so cannot form a cycle.
+        existing_runs = []
+        for root in roots:
+            base = os.path.dirname(root)
+            if len(roots) > 1:
+                try:
+                    _check_owned_dir(base)
+                except FileNotFoundError:
+                    continue
+            try:
+                _check_owned_dir(root)
+            except FileNotFoundError:
+                continue
+            run_locks.append(acquire_start_lock(
+                root, argparse.Namespace(label="run", input_digest=args.run_id)))
+            run_dir = os.path.join(root, args.run_id)
+            try:
+                _check_owned_dir(run_dir)
+            except FileNotFoundError:
+                continue
+            existing_runs.append(root)
+        if len(existing_runs) > 1:
+            raise RunnerError("ambiguous run namespace across candidate jobs roots")
+        selected = existing_runs[0] if existing_runs else skill_dir
+        jobs_root = os.path.join(selected, args.run_id, "jobs")
+        ensure_owned_dirs(selected, jobs_root)
+        return jobs_root, run_locks, coordination_lock
+    except BaseException:
+        for fd in reversed(run_locks):
+            release_start_lock(fd)
+        if coordination_lock is not None:
+            release_start_lock(coordination_lock)
+        raise
+
+
 def cmd_start(args, worker_argv) -> int:
     _require_detach_support()
     for flag, value in (("--skill", args.skill), ("--run-id", args.run_id)):
@@ -1837,15 +2121,6 @@ def cmd_start(args, worker_argv) -> int:
     if not worker_argv:
         raise RunnerError("no worker argv; place it after `--`")
 
-    base = jobs_root_base()
-    skill_dir = skill_runs_root(args.skill)
-    run_dir = os.path.join(skill_dir, args.run_id)
-    jobs_root = os.path.join(run_dir, "jobs")
-    ensure_owned_dirs(skill_dir if skill_dir != os.path.join(base, args.skill) else base, jobs_root)
-    if not args.no_sweep:
-        sweep_stale_runs(skill_dir, keep=run_dir)
-
-    job_id, job_dir = claim_job_dir(jobs_root)
     result_path = os.path.abspath(args.result_path) if args.result_path else None
 
     argv0 = worker_argv[0]
@@ -1917,7 +2192,8 @@ def cmd_start(args, worker_argv) -> int:
 
     conf = cfg(args.skill)
     meta = {
-        "job_id": job_id,
+        # mint_job_id emits fixed-width ASCII, including every collision retry.
+        "job_id": "00000000T000000Z-00000000",
         "skill": args.skill,
         "run_id": args.run_id,
         "label": args.label,
@@ -1932,10 +2208,40 @@ def cmd_start(args, worker_argv) -> int:
     }
     if windows_posix_shell:
         meta["windows_posix_shell"] = windows_posix_shell
+    meta_bytes = (json.dumps(meta, indent=2) + "\n").encode()
+    base = jobs_root_base()
+    skill_dir = skill_runs_root(args.skill)
+    run_dir = os.path.join(skill_dir, args.run_id)
+    ensure_owned_dirs(skill_dir if skill_dir != os.path.join(base, args.skill) else base, skill_dir)
+    if not args.no_sweep:
+        sweep_stale_runs(skill_dir, keep=run_dir)
+    jobs_root, run_locks, coordination_lock = acquire_run_namespace(args, skill_dir)
+    if coordination_lock is not None:
+        coordination_cleanup = lambda: release_start_lock(coordination_lock)
+        atexit.register(coordination_cleanup)
+    try:
+        start_lock = acquire_start_lock(jobs_root, args)
+        if start_lock is not None:
+            atexit.register(release_start_lock, start_lock)
+        existing_job_id = matching_job_id(jobs_root, args)
+        if existing_job_id is not None:
+            print(existing_job_id)
+            return 0
+        if len(meta_bytes) > META_READ_CAP:
+            raise RunnerError(
+                f"preflight failed: metadata exceeds the {META_READ_CAP}-byte "
+                "read cap; nothing was detached"
+            )
+        job_id, job_dir = claim_job_dir(jobs_root)
+    finally:
+        for fd in reversed(run_locks):
+            release_start_lock(fd)
+    meta["job_id"] = job_id
+    meta_bytes = (json.dumps(meta, indent=2) + "\n").encode()
     try:
         create_exclusive(
             os.path.join(job_dir, "meta.json"),
-            (json.dumps(meta, indent=2) + "\n").encode(),
+            meta_bytes,
         )
     except OSError as exc:
         raise RunnerError(f"cannot write job metadata for {job_id}: {exc}")
@@ -1953,7 +2259,13 @@ def cmd_start(args, worker_argv) -> int:
             "nothing was detached"
         )
 
-    if not detach_supervisor(job_dir, argv, result_path, conf):
+    # Durable on both detach paths: absence of pid is not proof that no child
+    # can still launch. Never reuse this identity once detach may have begun.
+    create_exclusive(os.path.join(job_dir, ".launch-attempted"))
+    if coordination_lock is not None:
+        atexit.unregister(coordination_cleanup)
+        release_start_lock(coordination_lock)
+    if not detach_supervisor(job_dir, argv, result_path, conf, start_lock):
         raise RunnerError(
             f"detach failed for job {job_id}: supervisor did not acknowledge; "
             f"inspect {job_dir}"
@@ -1976,9 +2288,33 @@ def _emit_states(rows, as_json: bool) -> None:
 
 def cmd_status(args) -> int:
     rows = []
+    if args.evidence and (not args.json or len(args.jobs) != 1):
+        raise RunnerError("status --evidence requires --json and exactly one job")
     for ref in args.jobs:
         job_dir = resolve_job_dir(ref, args.skill)
         rows.append((ref, job_dir, job_state(job_dir)))
+    if args.evidence:
+        ref, job_dir, state = rows[0]
+        try:
+            _check_owned_dir(job_dir)
+            meta = json.loads(read_owned(os.path.join(job_dir, "meta.json"), META_READ_CAP))
+            if (not isinstance(meta, dict) or meta.get("job_id") != os.path.basename(job_dir)
+                    or not isinstance(meta.get("input_digest"), str)
+                    or not _is_safe_token(meta.get("run_id"))
+                    or "result_path" not in meta
+                    or not isinstance(meta.get("result_path"), (str, type(None)))
+                    or not isinstance(meta.get("result_sidecars"), list)
+                    or not all(isinstance(value, str) for value in meta["result_sidecars"])):
+                raise ValueError("invalid job evidence identity")
+        except (OSError, Unreadable, ValueError, TypeError) as exc:
+            raise RunnerError(f"cannot collect status evidence at {job_dir}: {exc}") from exc
+        print(json.dumps([{
+            "ref": ref, "job_dir": job_dir, "state": state,
+            "producer_job_id": meta["job_id"], "input_digest": meta["input_digest"],
+            "run_id": meta["run_id"], "result_path": meta["result_path"],
+            "result_sidecars": meta["result_sidecars"],
+        }]))
+        return 0
     _emit_states(rows, args.json)
     return 0
 
@@ -1990,10 +2326,10 @@ def cmd_wait(args) -> int:
     while True:
         # Settled states are final; only still-running jobs get re-read.
         rows = [
-            (ref, d, state if state != "running" else job_state(d))
+            (ref, d, state if state not in ("starting", "running") else job_state(d))
             for ref, d, state in rows
         ]
-        if all(state != "running" for _, _, state in rows):
+        if all(state not in ("starting", "running") for _, _, state in rows):
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -2023,6 +2359,29 @@ def _attest_job_result(data: bytes, job_id: str) -> bytes:
 
 
 def cmd_result(args) -> int:
+    if getattr(args, "terminal", False):
+        if not args.job or args.path:
+            raise RunnerError("result --terminal requires a job id and excludes --path")
+        job_dir = resolve_job_dir(args.job, args.skill)
+        state = job_state(job_dir)
+        if state not in TERMINAL_STATES or state == "done":
+            sys.stderr.write(f"peer-job-runner: {state}; terminal failure evidence unavailable\n")
+            return 2 if state in ("starting", "running") else 3
+        meta = json.loads(read_owned(os.path.join(job_dir, "meta.json"), META_READ_CAP))
+        if meta.get("job_id") != os.path.basename(job_dir):
+            raise Unreadable("job metadata identity does not match the persisted job")
+        reason = read_owned(os.path.join(job_dir, "reason"), META_READ_CAP).decode("utf-8").strip()
+        _emit_bytes((json.dumps({
+            "version": 1,
+            "kind": "runner_terminal_failure",
+            "producer_job_id": meta["job_id"],
+            "input_digest": meta.get("input_digest"),
+            "state": state,
+            "reason": reason,
+            "result_path": meta.get("result_path"),
+            "result_sidecars": meta.get("result_sidecars", []),
+        }) + "\n").encode())
+        return 0
     if not getattr(args, "path", None) and not args.job:
         sys.stderr.write("peer-job-runner: result needs a job id or --path FILE\n")
         return 2
@@ -2031,7 +2390,7 @@ def cmd_result(args) -> int:
             sys.stderr.write("peer-job-runner: result --path requires the owning job id\n")
             return 2
         job_dir = resolve_job_dir(args.job, args.skill)
-        if job_state(job_dir) == "running":
+        if job_state(job_dir) in ("starting", "running"):
             sys.stderr.write("peer-job-runner: running\n")
             return 2
         try:
@@ -2055,7 +2414,7 @@ def cmd_result(args) -> int:
     if state == "unreadable":
         sys.stderr.write(f"peer-job-runner: job state unreadable (ownership or corruption): {job_dir}\n")
         return 4
-    if state == "running":
+    if state in ("starting", "running"):
         sys.stderr.write("peer-job-runner: running\n")
         return 2
     if state != "done":
@@ -2093,6 +2452,9 @@ def cmd_reap(args) -> int:
         pid_doc = json.loads(read_owned(os.path.join(job_dir, "pid"), META_READ_CAP))
     except (Unreadable, OSError, ValueError):
         pid_doc = None
+    if not isinstance(pid_doc, dict) and os.path.lexists(os.path.join(job_dir, ".launch-attempted")):
+        sys.stderr.write("peer-job-runner: unresolved launch; retain job directory and retry status/reap after pid publication\n")
+        return 2
     sup_pid = pid_doc.get("supervisor_pid") if isinstance(pid_doc, dict) else None
     sup_pgid = pid_doc.get("supervisor_pgid") if isinstance(pid_doc, dict) else None
     worker_pid = pid_doc.get("worker_pid") if isinstance(pid_doc, dict) else None
@@ -2211,6 +2573,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="print each job's state word")
     p_status.add_argument("--skill", default=None, help="limit job-id lookup to this skill")
     p_status.add_argument("--json", action="store_true")
+    p_status.add_argument("--evidence", action="store_true", help="include bounded job identity for one --json status")
     p_status.add_argument("jobs", nargs="+", help="job ids or job dir paths")
 
     p_wait = sub.add_parser(
@@ -2227,6 +2590,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_result.add_argument("--skill", default=None, help="limit job-id lookup to this skill")
     p_result.add_argument("job", nargs="?", default=None)
+    p_result.add_argument(
+        "--terminal", action="store_true",
+        help="emit runner-owned terminal failure evidence without requiring worker output",
+    )
     p_result.add_argument(
         "--path",
         default=None,

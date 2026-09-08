@@ -3,7 +3,7 @@
 import { execFileSync } from "node:child_process"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 
 function regularPath(repo, absolute, { allowMissingLeaf = false } = {}) {
@@ -774,6 +774,7 @@ function validAuthorizationReview(repo, review, base) {
   const entry = preflight(repo, base)
   if (entry.input !== "valid" || !entry.clean) return { ok: false, result: { ...entry, status: "concurrent_change" } }
   const receipt = review?.review_receipt
+  if (validReviewShape(review) && receipt.cross_model.status === "blocked") return { ok: false, result: blockedLifecycle(review) }
   if (
     !validReviewShape(review)
     || review.status !== "complete"
@@ -1327,10 +1328,28 @@ function validManifestAccounting(value, status) {
   return { assigned, insufficient: value.insufficient_evidence }
 }
 
-function validCrossModelEvidence(value, canonical) {
+function crossModelProjection(value) {
+  const { attempts, accepted_attempt, accepted_reviewer, reviewer, outcome, lifecycle, ...projection } = value
+  return projection
+}
+
+function validRouteIdentity(value) {
+  const identities = {
+    codex: ["codex", "codex"],
+    claude: ["claude", "claude"],
+    "grok-cli": ["grok", "grok"],
+    "grok-cursor": ["grok", "cursor-agent"],
+    cursor: ["cursor", "cursor-agent"],
+    composer: ["composer", "cursor-agent"],
+  }
+  const expected = identities[value.route]
+  return Array.isArray(expected) && value.target === expected[0] && value.harness === expected[1]
+}
+
+function validCrossModelCore(value, canonical) {
   if (!record(value) || !["complete", "incomplete", "not_started"].includes(value.status)) return false
-  if (value.status === "not_started") return nonemptyString(value.terminal_reason) && Object.keys(value).every((key) => key === "status" || key === "terminal_reason")
   if (value.status === "complete" ? value.terminal_reason !== null : !nonemptyString(value.terminal_reason)) return false
+  if (value.status === "not_started") return true
   const receiptSupported = typeof value.receipt_supported === "boolean" && value.receipt_supported
   const expectedIndependence = value.host_serving_family !== "unknown"
     && value.serving_family !== "unknown"
@@ -1340,8 +1359,11 @@ function validCrossModelEvidence(value, canonical) {
     && REVIEW_SHA_PATTERN.test(value.head_sha)
     && nonemptyString(value.branch)
     && /^[0-9a-fA-F]{64}$/.test(value.full_change_digest)
-    && Number.isInteger(value.hard_budget_secs) && value.hard_budget_secs > 0
+    && Number.isInteger(value.hard_budget_secs)
+    && value.hard_budget_secs > 0
     && ["route", "target", "harness", "host_serving_family", "serving_family", "model_requested", "model_actual", "effort_requested", "effort_actual"].every((field) => nonemptyString(value[field]))
+    && validRouteIdentity(value)
+    && (value.producer_job_id === null || (nonemptyString(value.producer_job_id) && value.producer_job_id !== "unverified"))
     && typeof value.receipt_supported === "boolean"
     && typeof value.independence_verified === "boolean"
     && value.independence_verified === expectedIndependence
@@ -1350,6 +1372,45 @@ function validCrossModelEvidence(value, canonical) {
     && value.head_sha === canonical.head_sha
     && value.branch === canonical.branch
     && value.full_change_digest === canonical.full_change_digest
+}
+
+function validCrossModelEvidence(value, canonical) {
+  if (value?.status === "blocked") {
+    const allowed = ["status", "terminal_reason", "base_sha", "head_sha", "branch", "full_change_digest", "attempts", "accepted_attempt", "accepted_reviewer", "unresolved_obligations"]
+    if (Object.keys(value).some((name) => !allowed.includes(name)) || value.terminal_reason !== null || value.accepted_attempt !== null || value.accepted_reviewer !== null) return false
+    if (["base_sha", "head_sha", "branch", "full_change_digest"].some((name) => value[name] !== canonical[name])) return false
+    if (!Array.isArray(value.attempts) || value.attempts.some((attempt) => attempt?.outcome !== "failed")) return false
+    if (value.attempts.length && !validCrossModelEvidence({ ...value.attempts.at(-1), attempts: value.attempts, accepted_attempt: null, accepted_reviewer: "adversarial-reviewer" }, canonical)) return false
+    if (!Array.isArray(value.unresolved_obligations) || value.unresolved_obligations.length !== 1) return false
+    const obligation = value.unresolved_obligations[0]
+    const fields = ["reviewer", "attempt_number", "attempt_path", "attempt_sha256", "route", "target", "harness", "hard_budget_secs", "model_requested", "effort_requested", "receipt_supported", "producer_job_id", "run_id", "job_dir", "state"]
+    return record(obligation) && Object.keys(obligation).every((name) => fields.includes(name))
+      && fields.filter((name) => !["attempt_number", "hard_budget_secs", "receipt_supported"].includes(name)).every((name) => nonemptyString(obligation[name]))
+      && validRouteIdentity(obligation) && obligation.reviewer === `adversarial-${obligation.target}`
+      && !value.attempts.some((attempt) => attempt.reviewer === obligation.reviewer)
+      && obligation.attempt_number === value.attempts.length + 1 && /^[0-9a-f]{64}$/.test(obligation.attempt_sha256)
+      && Number.isInteger(obligation.hard_budget_secs) && obligation.hard_budget_secs > 0 && typeof obligation.receipt_supported === "boolean"
+      && ["starting", "running"].includes(obligation.state) && obligation.producer_job_id !== "unverified"
+  }
+  if (value && Object.hasOwn(value, "unresolved_obligations")) return false
+  if (!validCrossModelCore(value, canonical)) return false
+  if (value.status === "not_started") return nonemptyString(value.terminal_reason) && Object.keys(value).every((key) => key === "status" || key === "terminal_reason")
+  if (!Array.isArray(value.attempts) || value.attempts.length === 0 || !nonemptyString(value.accepted_reviewer)) return false
+  const attempts = value.attempts
+  if (!attempts.every((attempt) => record(attempt) && ["complete", "incomplete"].includes(attempt.status) && ["completed", "failed"].includes(attempt.outcome) && ["started", "no_job"].includes(attempt.lifecycle) && attempt.reviewer === `adversarial-${attempt.target}` && validCrossModelCore(attempt, canonical))) return false
+  if (new Set(attempts.map((attempt) => attempt.reviewer)).size !== attempts.length) return false
+  const completed = attempts.filter((attempt) => attempt.outcome === "completed")
+  if (completed.length > 1 || (completed.length === 1 && attempts.at(-1) !== completed[0])) return false
+  if (attempts.some((attempt) => attempt.lifecycle === "no_job" && (attempt.producer_job_id !== null || attempt.outcome !== "failed" || attempt.status !== "incomplete" || attempt.terminal_reason !== "no_job"))) return false
+  if (attempts.some((attempt) => attempt.outcome === "failed" && (attempt.serving_family !== "unknown" || attempt.model_actual !== "unverified" || attempt.effort_actual !== "unverified" || attempt.independence_verified !== false))) return false
+  if (completed.some((attempt) => attempt.status === "incomplete" && attempt.terminal_reason !== "insufficient_evidence")) return false
+  if (attempts.some((attempt) => attempt.lifecycle === "started" && attempt.producer_job_id === null)) return false
+  if (attempts.some((attempt) => attempt.outcome === "failed" && (attempt.status !== "incomplete" || validManifestAccounting(attempt.manifest_accounting, attempt.status)?.assigned.length !== 0))) return false
+  if (completed.some((attempt) => attempt.lifecycle !== "started" || JSON.stringify([...validManifestAccounting(attempt.manifest_accounting, attempt.status).assigned].sort()) !== JSON.stringify([...canonical.changed_paths].sort()))) return false
+  const expectedAcceptedAttempt = completed.length === 1 ? attempts.indexOf(completed[0]) + 1 : null
+  const expectedAcceptedReviewer = completed.length === 1 ? completed[0].reviewer : "adversarial-reviewer"
+  const projectedAttempt = expectedAcceptedAttempt === null ? attempts.at(-1) : attempts[expectedAcceptedAttempt - 1]
+  return value.accepted_attempt === expectedAcceptedAttempt && value.accepted_reviewer === expectedAcceptedReviewer && jsonEqual(crossModelProjection(value), crossModelProjection(projectedAttempt))
 }
 
 function validCanonicalEnvelope(review) {
@@ -1383,11 +1444,16 @@ function validCanonicalEnvelope(review) {
 
 function validReviewShape(review) {
   const receipt = review?.review_receipt
-  return record(review)
-    && TERMINAL_STATUSES.has(review.status)
+  if (!record(review) || !record(receipt) || !validCanonicalEnvelope(review)) return false
+  if (receipt?.cross_model?.status === "blocked") {
+    const obligation = receipt.cross_model.unresolved_obligations?.[0]
+    if (!record(obligation) || !Number.isInteger(obligation.attempt_number) || !nonemptyString(obligation.target)
+      || obligation.run_id !== review.run_id || obligation.attempt_path !== join(resolve(review.artifact_path), `adversarial-attempt-${obligation.attempt_number}-${obligation.target}`, "manifest.json")
+      || !nonemptyString(obligation.job_dir) || !isAbsolute(obligation.job_dir) || basename(obligation.job_dir) !== obligation.producer_job_id || basename(dirname(obligation.job_dir)) !== "jobs" || basename(dirname(dirname(obligation.job_dir))) !== review.run_id || basename(dirname(dirname(dirname(obligation.job_dir)))) !== "ce-code-review"
+      || review.verdict !== "Not ready" || review.status === "complete" || ["findings", "actionable_findings", "triage_groups", "pre_existing_findings"].some((name) => !Array.isArray(review[name]) || review[name].length !== 0)) return false
+  }
+  return TERMINAL_STATUSES.has(review.status)
     && VERDICTS.has(review.verdict)
-    && record(receipt)
-    && validCanonicalEnvelope(review)
     && TERMINAL_STATUSES.has(receipt.terminal_status)
     && review.status === receipt.terminal_status
     && nonemptyString(receipt.branch)
@@ -1399,12 +1465,14 @@ function validReviewShape(review) {
       head_sha: receipt.head_sha,
       branch: receipt.branch,
       full_change_digest: receipt.full_change_digest,
+      changed_paths: review.scope.changed_paths,
     })
     && validCrossModelEvidence(review.coverage.cross_model, {
       base_sha: receipt.base_sha,
       head_sha: receipt.head_sha,
       branch: receipt.branch,
       full_change_digest: receipt.full_change_digest,
+      changed_paths: review.scope.changed_paths,
     })
     && jsonEqual(receipt.cross_model, review.coverage.cross_model)
     && uniqueStrings(receipt.selected_reviewers)
@@ -1502,7 +1570,7 @@ function isPeerReviewer(reviewer) {
   return reviewer !== "adversarial-reviewer" && /^adversarial-[a-z0-9][a-z0-9-]*$/.test(reviewer)
 }
 
-function validCrossModelRoster(receipt, changedPaths, terminalStatus) {
+function validCrossModelRoster(receipt, changedPaths) {
   const selected = new Set(receipt.selected_reviewers)
   const required = new Set(receipt.required_reviewers)
   const completed = new Set(receipt.completed_reviewers)
@@ -1511,26 +1579,20 @@ function validCrossModelRoster(receipt, changedPaths, terminalStatus) {
   const evidence = receipt.cross_model
   if (peers.length > 1) return false
   if (evidence.status === "not_started") return peers.length === 0
-  if (peers.length !== 1) return false
-  const peer = peers[0]
-  const localFallbackSelected = selected.has("adversarial-reviewer") && required.has("adversarial-reviewer")
-  const localFallbackComplete = localFallbackSelected && completed.has("adversarial-reviewer")
-  const localFallbackFailed = localFallbackSelected && failed.has("adversarial-reviewer")
+  if (evidence.status === "blocked") return peers.length === 0
+  if (!selected.has(evidence.accepted_reviewer)) return false
+  if (evidence.accepted_reviewer === "adversarial-reviewer") return peers.length === 0 && required.has("adversarial-reviewer")
+  if (peers.length !== 1 || peers[0] !== evidence.accepted_reviewer || !completed.has(peers[0]) || failed.has(peers[0])) return false
   const accounting = validManifestAccounting(evidence.manifest_accounting, evidence.status)
-  if (!accounting) return false
-  if (completed.has(peer)) {
-    if (failed.has(peer)) return false
-    if (JSON.stringify([...accounting.assigned].sort()) !== JSON.stringify([...changedPaths].sort())) return false
-    return evidence.status !== "incomplete" || accounting.insufficient.length > 0
-  }
-  return failed.has(peer)
-    && evidence.status === "incomplete"
-    && accounting.assigned.length === 0
-    && (localFallbackComplete || (terminalStatus !== "complete" && localFallbackFailed))
+  return accounting !== null && JSON.stringify([...accounting.assigned].sort()) === JSON.stringify([...changedPaths].sort())
 }
 
 function malformed(reason, observed = {}) {
   return { status: "malformed", reason, ...observed }
+}
+
+function blockedLifecycle(review, observed = {}) {
+  return { status: "blocked_lifecycle", terminal_status: review.review_receipt.terminal_status, unresolved_obligations: review.review_receipt.cross_model.unresolved_obligations, artifact_path: review.artifact_path, run_id: review.run_id, ...observed }
 }
 
 function validateReview(repo, expectedFile, reviewFile, { final = false } = {}) {
@@ -1599,6 +1661,7 @@ function validateReview(repo, expectedFile, reviewFile, { final = false } = {}) 
   if (receipt.completed_reviewers.length > 0 && receipt.terminal_status === "failed") {
     return malformed("terminal_status", observed)
   }
+  if (receipt.cross_model.status === "blocked") return blockedLifecycle(review, observed)
 
   const failedRequired = receipt.failed_reviewers
     .filter((entry) => entry.required)

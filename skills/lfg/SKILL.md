@@ -28,11 +28,11 @@ Before step 1, interpret whether the invoking conversation expresses semantic in
 
    GATE: STOP. Read the structured return before continuing. Only a valid `status: complete` may advance; every other status or malformed return stops the pipeline.
 
-3. **Read `references/review-followup.md` now**, then invoke the `ce-simplify-code` skill on the branch diff — **skip** only the invocation, never the read, when the change is docs-only (only markdown/docs paths changed) or trivial (roughly under 10 changed lines). That file governs steps 3 through 6, which have no usable form without it: only it carries this step's scope and structure pins, the review read-back, which findings step 5 applies and how they are committed, and the residual record step 6 makes durable.
+3. **Read `references/review-followup.md` now**, then invoke the `ce-simplify-code` skill on the branch diff. For docs-only or trivial changes (roughly under 10 changed lines), skip the invocation, not the read. The reference owns steps 3–6: simplification scope and structure pins, review consumption, eligible fixes and commits, and the durable residual record.
 
 4. Invoke the `ce-code-review` skill with `mode:agent plan:<plan-path-from-step-1>`.
 
-   GATE: STOP. A `settled_conflict`-stamped finding whose evidence is invalidating — the settled decision cannot work: infeasible, wrong-thing, or destructive — stops the pipeline as blocked, with the finding reported, before the shipping precondition.
+   GATE: STOP. Before ordinary status or findings handling, `cross_model.status: blocked` with non-empty `unresolved_obligations` stops the pipeline, even with top-level `degraded` or `failed`. Preserve recovery identity through `references/review-followup.md`; no fallback, fresh review, apply, residual completion, shipping, or DONE may bypass this stop. A `settled_conflict`-stamped finding with evidence that the settled decision cannot work also blocks shipping; report the finding.
 
 **Shipping precondition (steps 5–9).** Run `git remote` once before the shipping steps. No remote means shipping is local-only: make every commit the steps below call for, but **skip every push, PR create/edit, and CI-watch action**, including step 9 in full. That is terminal, not an error.
 
@@ -48,7 +48,7 @@ Before step 1, interpret whether the invoking conversation expresses semantic in
 
 7. Invoke the `ce-test-browser` skill with `mode:pipeline`.
 
-8. Ship: the goal is the remaining work committed, pushed, and in an open PR whose URL you hold. **Read `references/shipping-tail.md` first** — it governs steps 8 through 10 — then invoke the `ce-commit-push-pr` skill with `mode:pipeline branding:on` unless that file routes this run elsewhere. Only it carries when a project-defined process supersedes that default and the blocked stop when it falls short, what LFG threads into it, the `New concepts:` trailer and ticket back-fill, the no-remote substitution, and step 9's stack handoff. Invoking without it overrides a project's shipping process and, with no remote, drives an impossible push.
+8. Ship: the goal is the remaining work committed, pushed, and in an open PR whose URL you hold. **Read `references/shipping-tail.md` first.** It owns steps 8–10, including project-defined and no-remote routes, their completion gates, handoff context, and close-out. When it selects the default route, invoke the `ce-commit-push-pr` skill with `mode:pipeline branding:on`. Do not reconstruct the shipping handoff without that reference.
 
 9. **Watch the PR to CI-decided via `ce-babysit-pr`** (only when an open PR exists for the current branch)
 

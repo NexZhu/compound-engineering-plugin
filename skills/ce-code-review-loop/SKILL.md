@@ -67,6 +67,8 @@ Resolve `references/loop-protocol.md` relative to this `SKILL.md`, read it only 
 
 If no route qualifies before dispatch, return `ce-code-review: skill_unreachable`. A deliberate slash/dollar parser misuse is `ce-code-review: invocation_adapter_error`, not proof the skill is unavailable. Once dispatch may have started, runtime failure, timeout, missing or truncated response, transport loss, wrong actual skill/arguments/checkout, or malformed response is `ce-code-review: invocation_execution_failure`; do not fallback. For pre-dispatch unreachable or adapter failure, include one copyable user-facing invocation in the active harness form using `mode:agent depth:full grouping:auto base:<resolved-base-sha>` and the optional plan. The rendered invocation is output only; never execute it inside the loop.
 
+A canonical `blocked_lifecycle` handoff is not an invocation failure. Preserve its separate unresolved obligation, prepared attempt, retained job/run identity, and artifact path; return `Non-converged` without accepting findings or authorizing fresh dispatch. The next bounded cycle is recovery and terminal evidence collection for that existing job, not another review invocation.
+
 ## Authority and Interaction
 
 - Automatic repair authority covers **mechanical** findings only: repository evidence already establishes both the defect and required behavior, and verification can prove the fix without choosing new semantics.
@@ -109,10 +111,11 @@ Completed work units: <N global waves + remediation cycles>
 Open actionable findings: <stable IDs and summaries or none>
 Decision blockers: <list or none>
 Reviewer coverage gaps: <list or none>
+Unresolved peer obligations: <prepared attempt, retained job/run identity, artifact path, and recovery obligation or none>
 Verification failures: <list or none>
 Concurrent change: <none or observed branch/HEAD/path change>
-ce-code-review: <complete, degraded, failed, skill_unreachable, invocation_adapter_error, invocation_execution_failure, malformed, or not_run>
-Next bounded cycle: <exact canonical invocation, defect family, or user decision>
+ce-code-review: <complete, degraded, failed, blocked_lifecycle, skill_unreachable, invocation_adapter_error, invocation_execution_failure, malformed, or not_run>
+Next bounded cycle: <existing-job recovery, exact canonical invocation, defect family, or user decision>
 ```
 
 ## Completion Rules

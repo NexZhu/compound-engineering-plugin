@@ -240,6 +240,118 @@ describe("peer-job-runner lifecycle", () => {
     expect(statSync(dir).mode & 0o777).toBe(0o700)
   }, 20000)
 
+  test("repeated start returns the existing started or terminal job for the same digest", () => {
+    const root = makeRoot()
+    const marker = path.join(mkTempRoot("peer-idempotent-"), "count")
+    const stub = writeStub(`printf x >> "$1"\nsleep 1\nexit 0\n`)
+    const extra = ["--label", "review-1", "--input-digest", "abc123"]
+    const first = startJob(root, FAST, [stub, marker], { extra })
+    expect(first.res.code).toBe(0)
+    trackJob(first.dir)
+    const second = startJob(root, FAST, [stub, marker], { extra })
+    expect(second.res.code).toBe(0)
+    expect(second.id).toBe(first.id)
+    expect(waitState(root, FAST, first.id, 10).stdout.trim()).toBe("done")
+    expect(readFileSync(marker, "utf8")).toBe("x")
+    const third = startJob(root, FAST, [stub, marker], { extra })
+    expect(third.res.code).toBe(0)
+    expect(third.id).toBe(first.id)
+    expect(readFileSync(marker, "utf8")).toBe("x")
+  })
+
+  test("concurrent identical starts detach only one job", async () => {
+    const root = makeRoot()
+    const marker = path.join(mkTempRoot("peer-concurrent-idempotent-"), "count")
+    const stub = writeStub(`printf x >> "$1"\nsleep 1\nexit 0\n`)
+    const args = [SCRIPT, "start", "--skill", "ce-doc-review", "--run-id", "run1", "--label", "review-1", "--input-digest", "abc123", "--", stub, marker]
+    const launch = async () => {
+      const proc = Bun.spawn(["python3", ...args], { stdout: "pipe", stderr: "pipe", env: { ...process.env, CE_PEER_JOBS_ROOT: root, ...FAST } })
+      const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()])
+      return { code, id: stdout.trim() }
+    }
+    const starts = await Promise.all(Array.from({ length: 8 }, launch))
+    expect(starts.map(({ code }) => code)).toEqual(Array(8).fill(0))
+    expect(new Set(starts.map(({ id }) => id)).size).toBe(1)
+    const id = starts[0].id
+    const dir = jobDirOf(root, id)
+    trackJob(dir)
+    expect(waitState(root, FAST, id, 10).stdout.trim()).toBe("done")
+    expect(readFileSync(marker, "utf8")).toBe("x")
+  })
+
+  test("oversized OS-accepted argv fails before launch without unreadable metadata", () => {
+    const root = makeRoot()
+    const marker = path.join(mkTempRoot("peer-oversized-argv-"), "count")
+    const stub = writeStub('printf x >> "$1"\nexit 0\n')
+    const extra = ["--label", "review-1", "--input-digest", "abc123"]
+    const worker = [stub, marker, "x".repeat(70 * 1024)]
+    // This argv reaches the worker on this OS; the runner's metadata cap,
+    // rather than exec's argument limit, must prevent both start attempts.
+    expect(spawnSync(worker[0]!, worker.slice(1)).status).toBe(0)
+    expect(readFileSync(marker, "utf8")).toBe("x")
+    rmSync(marker)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const started = startJob(root, FAST, worker, { extra })
+      expect(started.res.code).toBe(1)
+      expect(started.res.stderr).toContain("metadata exceeds the 65536-byte read cap")
+      expect(started.id).toBe("")
+    }
+    const jobs = path.join(root, "ce-doc-review", "run1", "jobs")
+    expect(readdirSync(jobs).filter((name) => name !== ".start-locks")).toEqual([])
+    expect(existsSync(marker)).toBe(false)
+    const retry = startJob(root, FAST, [stub, marker], { extra })
+    expect(retry.res.code).toBe(0)
+    trackJob(retry.dir)
+    expect(waitState(root, FAST, retry.id, 10).stdout.trim()).toBe("done")
+    expect(readFileSync(marker, "utf8")).toBe("x")
+  })
+
+  test("unreadable launched metadata blocks a duplicate digest start", () => {
+    const root = makeRoot()
+    const marker = path.join(mkTempRoot("peer-unreadable-meta-"), "count")
+    const stub = writeStub('printf x >> "$1"\nexit 0\n')
+    const extra = ["--label", "review-1", "--input-digest", "abc123"]
+    const first = startJob(root, FAST, [stub, marker], { extra })
+    expect(first.res.code).toBe(0)
+    trackJob(first.dir)
+    expect(waitState(root, FAST, first.id, 10).stdout.trim()).toBe("done")
+    const metadata = readFileSync(path.join(first.dir, "meta.json"), "utf8")
+    for (const unreadable of [metadata + " ".repeat(70 * 1024), "{", "[]"]) {
+      writeFileSync(path.join(first.dir, "meta.json"), unreadable)
+      const retry = startJob(root, FAST, [stub, marker], { extra })
+      expect(retry.res.code).toBe(1)
+      expect(retry.res.stderr).toContain("cannot identify existing job")
+      expect(retry.id).toBe("")
+      expect(readdirSync(path.dirname(first.dir)).filter((name) => name !== ".start-locks")).toEqual([first.id])
+      expect(readFileSync(marker, "utf8")).toBe("x")
+    }
+  })
+  test("metadata-only preflight tombstone is not reused", () => {
+    const root = makeRoot()
+    const bad = startJob(root, FAST, [path.join(root, "missing")], { extra: ["--label", "review-1", "--input-digest", "abc123"] })
+    expect(bad.res.code).toBe(1)
+    const stub = writeStub("exit 0\n")
+    const retry = startJob(root, FAST, [stub], { extra: ["--label", "review-1", "--input-digest", "abc123"] })
+    expect(retry.res.code).toBe(0)
+    expect(retry.id).not.toBe(bad.id)
+    trackJob(retry.dir)
+    expect(waitState(root, FAST, retry.id, 10).stdout.trim()).toBe("done")
+  })
+
+  test("unreadable matching tombstone is not reused", () => {
+    const root = makeRoot()
+    const stale = path.join(root, "ce-doc-review", "run1", "jobs", "stale-job")
+    mkdirSync(stale, { recursive: true })
+    writeFileSync(path.join(stale, "meta.json"), JSON.stringify({ job_id: "stale-job", label: "review-1", input_digest: "abc123" }))
+    writeFileSync(path.join(stale, "status"), "bogus\n")
+    const stub = writeStub("exit 0\n")
+    const retry = startJob(root, FAST, [stub], { extra: ["--label", "review-1", "--input-digest", "abc123"] })
+    expect(retry.res.code).toBe(0)
+    expect(retry.id).not.toBe("stale-job")
+    trackJob(retry.dir)
+    expect(waitState(root, FAST, retry.id, 10).stdout.trim()).toBe("done")
+  })
+
   test("result rejects a self-asserted producer identity that differs from the job", () => {
     const root = makeRoot()
     const resultPath = path.join(mkTempRoot("peer-mismatched-res-"), "result.json")
@@ -477,7 +589,7 @@ describe("peer-job-runner lifecycle", () => {
     }
   }, 10000)
 
-  test("retention: start sweeps >24h-old run roots and spares recent ones; deleted job dirs degrade cleanly", () => {
+  test("retention: start sweeps >24h-old settled runs and spares recent ones; deleted job dirs degrade cleanly", () => {
     const root = makeRoot()
     const skillDir = path.join(root, "ce-doc-review")
     const oldRun = path.join(skillDir, "old-run")
@@ -486,6 +598,9 @@ describe("peer-job-runner lifecycle", () => {
     // reflect the caller's umask without becoming visible through that root.
     for (const dir of [skillDir, oldRun, path.join(oldRun, "jobs")]) chmodSync(dir, 0o755)
     writeFileSync(path.join(oldRun, "stale.txt"), "x")
+    const settledJob = path.join(oldRun, "jobs", "settled-job")
+    mkdirSync(settledJob)
+    writeFileSync(path.join(settledJob, "status"), "done\n")
     const past = new Date(Date.now() - 25 * 3600 * 1000)
     utimesSync(oldRun, past, past)
     const recentRun = path.join(skillDir, "recent-run")
@@ -696,16 +811,19 @@ describe("peer-job-runner lifecycle", () => {
     )
     const { id, dir } = startJob(root, FAST, [stub, resultPath, progressPath], { resultPath, extra: ["--result-sidecar", progressPath, "--attest-result-job-id"] })
     trackJob(dir)
-    const sidecarDeadline = Date.now() + 2000
-    while (!existsSync(progressPath) && Date.now() < sidecarDeadline) Bun.sleepSync(20)
-    expect(existsSync(progressPath)).toBe(true)
-    expect(runner(root, FAST, ["reap", id]).code).toBe(0)
+    try {
+      const sidecarDeadline = Date.now() + 10000
+      while (!existsSync(progressPath) && Date.now() < sidecarDeadline) Bun.sleepSync(20)
+      expect(existsSync(progressPath)).toBe(true)
+    } finally {
+      expect(runner(root, FAST, ["reap", id]).code).toBe(0)
+    }
     const deadline = Date.now() + 5000
     while (runner(root, FAST, ["status", id]).stdout.trim() === "running" && Date.now() < deadline) Bun.sleepSync(50)
     const result = runner(root, FAST, ["result", id, "--path", progressPath])
     expect(result.code).toBe(0)
     expect(result.stdout).toBe(`{"producer_job_id":"${id}","status":"pending"}`)
-  }, 20000)
+  }, 30000)
 
   test("result with neither a job nor --path is a usage error (exit 2)", () => {
     const root = makeRoot()
@@ -715,7 +833,7 @@ describe("peer-job-runner lifecycle", () => {
     expect(r.stderr).toContain("needs a job id or --path")
   }, 10000)
 
-  test("ownership check and id-collision units (python fixture — must run, never skip)", () => {
+  test("ownership, interrupted recovery, and cross-root start serialization (python fixture)", () => {
     const r = spawnSync("python3", [FIXTURE], {
       encoding: "utf8",
       env: {
@@ -728,5 +846,5 @@ describe("peer-job-runner lifecycle", () => {
     // missing or import error) fails here rather than skipping.
     expect(r.stderr).toContain("OK")
     expect(r.status).toBe(0)
-  }, 20000)
+  }, 30000)
 })

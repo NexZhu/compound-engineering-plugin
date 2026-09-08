@@ -195,6 +195,40 @@ describe("ce-work review contract", () => {
     expect(shipping).toContain("Never substitute")
   })
 
+  // A canonical degraded review can have completed local coverage and empty findings
+  // while a detached peer remains unresolved. Status-only fallback loses that job.
+  test("direct review consumers gate unresolved lifecycle before status and findings", async () => {
+    const work = await readRepoFile("skills/ce-work/SKILL.md")
+    const shipping = await readRepoFile("skills/ce-work/references/shipping-workflow.md")
+    const findings = await readRepoFile("skills/ce-work/references/review-findings-followup.md")
+    const lfg = await readRepoFile("skills/lfg/SKILL.md")
+    const followup = await readRepoFile("skills/lfg/references/review-followup.md")
+
+    for (const owner of [findings, lfg]) {
+      expect(owner).toContain("cross_model.status: blocked")
+      expect(owner).toContain("non-empty `unresolved_obligations`")
+      expect(owner).toMatch(/before (interpreting review|ordinary) status/i)
+      expect(owner).toMatch(/`degraded` or `failed`/)
+    }
+    for (const recovery of [findings, followup]) {
+      for (const field of ["review_receipt.cross_model", "coverage.cross_model", "run_id", "artifact_path", "unresolved_obligations", "producer_job_id", "job_dir", "review.json"]) {
+        expect(recovery).toContain(field)
+      }
+      expect(recovery).toMatch(/Retain all run artifacts and job directories/)
+      expect(recovery).toMatch(/recovery back to `ce-code-review` for that existing job through its owning lifecycle protocol/)
+    }
+    expect(work).toContain("An unresolved review lifecycle blocks both paths")
+    expect(shipping).toContain("First load `references/review-findings-followup.md` and apply its Review lifecycle gate")
+    expect(shipping).toContain("Unavailable fallback is eligible only after the Review lifecycle gate clears")
+    expect(shipping).toContain("no completed coverage")
+    expect(shipping).not.toContain("route those through the unavailable path below")
+    expect(shipping).not.toContain("(or returns non-complete)")
+    expect(findings).toContain("then evaluate the Review lifecycle gate before consuming its output")
+    expect(findings).toContain("Only after the Review lifecycle gate clears")
+    expect(followup).toContain("Apply step 4's lifecycle gate first")
+    expect(lfg).toContain("no fallback, fresh review, apply, residual completion, shipping, or DONE may bypass this stop")
+  })
+
   test("delegates commit and PR to dedicated skills", async () => {
     const content = await readRepoFile("skills/ce-work/SKILL.md")
     // Commit/PR delegation content extracted to references/shipping-workflow.md
@@ -2306,7 +2340,7 @@ const DIGEST64 = "c".repeat(64)
 
 function receiptCrossModel(status = "not_started"): Record<string, unknown> {
   if (status === "not_started") return { status, terminal_reason: "not selected" }
-  return {
+  const core = {
     status,
     terminal_reason: status === "complete" ? null : "hard_timeout",
     base_sha: SHA40_A,
@@ -2318,19 +2352,18 @@ function receiptCrossModel(status = "not_started"): Record<string, unknown> {
     target: "claude",
     harness: "claude",
     host_serving_family: "codex",
-    serving_family: "claude",
+    serving_family: status === "complete" ? "claude" : "unknown",
     model_requested: "claude-opus-5",
-    model_actual: "claude-opus-5-20260801",
+    model_actual: status === "complete" ? "claude-opus-5-20260801" : "unverified",
     effort_requested: "high",
     effort_actual: "unverified",
     receipt_supported: true,
     producer_job_id: "job-123",
-    independence_verified: true,
-    manifest_accounting: {
-      directly_investigated: ["src/review.ts"],
-      insufficient_evidence: [],
-    },
+    independence_verified: status === "complete",
+    manifest_accounting: { directly_investigated: ["src/review.ts"], insufficient_evidence: [] },
   }
+  const failed = status !== "complete"
+  return { ...core, attempts: [{ reviewer: "adversarial-claude", outcome: failed ? "failed" : "completed", lifecycle: "started", ...core }], accepted_attempt: failed ? null : 1, accepted_reviewer: failed ? "adversarial-reviewer" : "adversarial-claude" }
 }
 
 function receiptFixture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -2536,19 +2569,18 @@ describe("ce-code-review receipt helper", () => {
   test("keeps complete status when only an optional peer failed", () => {
     const incomplete = receiptCrossModel("incomplete")
     incomplete.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
+    incomplete.attempts[0].manifest_accounting = incomplete.manifest_accounting
     const payload = receiptFixture({
-      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      reviewers: ["correctness", "adversarial"],
       coverage: { cross_model: incomplete },
       review_receipt: {
         base_sha: SHA40_A,
         head_sha: SHA40_B,
         branch: "feature/receipt",
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
-        failed_reviewers: [
-          { reviewer: "adversarial-openai", reason: "peer timed out", required: false },
-        ],
+        failed_reviewers: [],
         terminal_status: "complete",
         cross_model: incomplete,
       },
@@ -2734,20 +2766,19 @@ describe("ce-code-review receipt helper", () => {
   test("rejects degraded status without a required coverage gap", () => {
     const incomplete = receiptCrossModel("incomplete")
     incomplete.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
+    incomplete.attempts[0].manifest_accounting = incomplete.manifest_accounting
     const result = runReceiptHelper(receiptFixture({
       status: "degraded",
-      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      reviewers: ["correctness", "adversarial"],
       coverage: { cross_model: incomplete },
       review_receipt: {
         base_sha: SHA40_A,
         head_sha: SHA40_B,
         branch: "feature/receipt",
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         completed_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
-        failed_reviewers: [
-          { reviewer: "adversarial-openai", reason: "peer unavailable", required: false },
-        ],
+        failed_reviewers: [],
         terminal_status: "degraded",
         cross_model: incomplete,
       },
@@ -2804,21 +2835,21 @@ describe("ce-code-review receipt helper", () => {
   test("accepts a full failed payload when every dispatched reviewer failed", () => {
     const incomplete = receiptCrossModel("incomplete")
     incomplete.manifest_accounting = { directly_investigated: [], insufficient_evidence: [] }
+    incomplete.attempts[0].manifest_accounting = incomplete.manifest_accounting
     const payload = receiptFixture({
       status: "failed",
       verdict: "Not ready",
-      reviewers: ["correctness", "adversarial-openai", "adversarial"],
+      reviewers: ["correctness", "adversarial"],
       coverage: { cross_model: incomplete },
       review_receipt: {
         base_sha: SHA40_A,
         head_sha: SHA40_B,
         branch: "feature/receipt",
-        selected_reviewers: ["correctness-reviewer", "adversarial-openai", "adversarial-reviewer"],
+        selected_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         required_reviewers: ["correctness-reviewer", "adversarial-reviewer"],
         completed_reviewers: [],
         failed_reviewers: [
           { reviewer: "correctness-reviewer", reason: "timed out", required: true },
-          { reviewer: "adversarial-openai", reason: "peer unavailable", required: false },
           { reviewer: "adversarial-reviewer", reason: "malformed", required: true },
         ],
         terminal_status: "failed",
@@ -3076,18 +3107,28 @@ describe("ce-code-review pr-remote merge-base evidence", () => {
     const contract = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
     expect((contract.match(/CROSS_MODEL_MODEL_OVERRIDE_TARGET=/g) ?? []).length).toBeGreaterThanOrEqual(2)
     expect((contract.match(/CROSS_MODEL_MODEL_OVERRIDE=/g) ?? []).length).toBeGreaterThanOrEqual(2)
-    const initialFence = [...contract.split("**No-job same-route recovery:**")[0].matchAll(/```bash\n([\s\S]*?)```/g)].at(-1)?.[1] ?? ""
+    expect((contract.match(/CROSS_MODEL_EFFORT_OVERRIDE_TARGET="<preferred-effort-target-or-empty>"/g) ?? []).length).toBe(2)
+    expect((contract.match(/CROSS_MODEL_EFFORT_OVERRIDE=/g) ?? []).length).toBe(2)
+    expect(contract).toContain("Keep those original targets throughout fallback traversal")
+    const initialFence = [...contract.split("**Start recovery:**")[0].matchAll(/```bash\n([\s\S]*?)```/g)].at(-1)?.[1] ?? ""
     expect(initialFence).toContain("CROSS_MODEL_MODEL_OVERRIDE_TARGET")
     expect(initialFence).toContain("CROSS_MODEL_MODEL_OVERRIDE")
+    expect(initialFence).toContain("CROSS_MODEL_EFFORT_OVERRIDE_TARGET")
+    expect(initialFence).toContain("CROSS_MODEL_EFFORT_OVERRIDE=")
     expect(initialFence).toContain("CROSS_MODEL_MANIFEST_FILE")
+    expect(initialFence).toContain("CROSS_MODEL_ATTEMPT_FILE")
     expect(initialFence).toContain("CE_PEER_HARD_SECS=")
   })
-  test("cross-model no-job recovery is one bounded identical start", async () => {
+  test("cross-model start recovery preserves unresolved jobs before advancing", async () => {
     const contract = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
-    expect(contract).toContain("No-job same-route recovery")
-    expect(contract).toMatch(/rerun that exact `start` fence at most once/i)
-    expect(contract).toMatch(/same run ID, target, fixed route, model override pair, manifest file, base ref, and hard-budget environment/i)
-    expect(contract).toMatch(/second start.*no job ID.*local adversarial fallback/i)
+    expect(contract).toContain("Start recovery")
+    expect(contract).toMatch(/--input-digest \"?\$ATTEMPT_DIGEST\"?/i)
+    expect(contract).toContain("cross-model-review-manifest.mjs\" attempt-fields --attempt")
+    expect(contract).toMatch(/returns the existing starting, running, or terminal job/i)
+    expect(contract).toMatch(/Only a confirmed preflight failure with nothing detached/i)
+    expect(contract).toMatch(/stop traversal, retain its directory/i)
+    expect(contract).toMatch(/reap` returns 2 until its pid is published/i)
+    expect(contract).toContain("helper-produced `no-job.json`")
   })
 
   test("cross-model coverage reports autonomous complete-change truthfully", async () => {
@@ -3100,7 +3141,7 @@ describe("ce-code-review pr-remote merge-base evidence", () => {
 })
 
 describe("ce-code-review bounded complete-review contract", () => {
-  test("scales one complete external attempt and restores local coverage after no result", async () => {
+  test("scales ordered external attempts and restores local coverage after exhaustion", async () => {
     const skill = await readRepoFile("skills/ce-code-review/SKILL.md")
     const reference = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
     const dispatch = await readRepoFile("skills/ce-code-review/references/dispatch-reviewers.md")
@@ -3114,10 +3155,20 @@ describe("ce-code-review bounded complete-review contract", () => {
     expect(reference).toMatch(/hard_budget_secs|hard budget/i)
     expect(reference).toMatch(/budget \+ 10|peer-deadline-secs/i)
     expect(reference).toMatch(/budget \+ 30|CE_PEER_HARD_SECS/i)
-    expect(reference).toContain('--result-path "<run-dir>/adversarial-<target>.json"')
+    expect(reference).toContain('--result-path "<attempt-dir>/peer.json"')
     expect(combined).toMatch(/progress[\s\S]{0,400}non.finding evidence/i)
     expect(combined).toMatch(/terminal[\s\S]{0,500}(?:schema.shaped|validated)[\s\S]{0,500}(?:only|sole)|only[^\n]*terminal normalized artifact/i)
     expect(combined).toMatch(/local adversarial|adversarial-reviewer[\s\S]{0,500}(?:fallback|required)/i)
+    expect(reference).toContain("Any failure that ends external traversal before a job starts")
+    expect(reference).toContain("result --skill ce-code-review <job-id> --path")
+    expect(reference).toContain("result --skill ce-code-review <job-id> --terminal")
+    expect(reference).toContain("runner-failure --manifest <run-manifest> --attempt <attempt-manifest>")
+    expect(reference).toContain("--terminal <attempt-dir>/terminal-collected.json --job-id <persisted-job-id>")
+    expect(reference).toContain("helper-produced `no-job.json`")
+    const routing = await readRepoFile("skills/ce-code-review/references/select-and-route.md")
+    const finish = await readRepoFile("skills/ce-code-review/references/finish-review.md")
+    expect(routing).toContain("pending external sequence reserves the adversarial roster slot")
+    expect(finish).toContain("terminal materialized roster preserves every selected local reviewer")
     expect(combined).not.toMatch(/productive_scope_timeout|adversarial-review-retry-scope|materially narrower division|risk.sampled corroboration/i)
   })
 })
@@ -3181,7 +3232,7 @@ describe("ce-code-review agent receipt contract", () => {
         /pr-remote[^\n]*branch-remote[^\n]*(?:reviewed head branch\/ref identity|reviewed head)[^\n]*concrete reviewed head SHA[^\n]*(?:not|unrelated checkout)/i,
       )
       expect(contract).toContain(
-        "`complete` means every required reviewer completed and no required reviewer failed",
+        "`complete` means every required reviewer completed, no required reviewer failed, and no lifecycle obligation remains unresolved",
       )
       expect(contract).toContain(
         "A recorded optional failure (`required: false`) does not degrade `complete`",
@@ -3191,7 +3242,7 @@ describe("ce-code-review agent receipt contract", () => {
       )
       expect(contract).toContain("no terminal outcome may name an unselected reviewer")
       expect(contract).toContain(
-        "Use `degraded` only when at least one reviewer produced a usable completed return but a required reviewer failed",
+        "Use `degraded` when at least one reviewer produced a usable completed return but required coverage or lifecycle completion is missing",
       )
       expect(contract).toContain(
         "Use `failed` when dispatch began but no reviewer produced a usable completed return",
@@ -3201,7 +3252,10 @@ describe("ce-code-review agent receipt contract", () => {
       /required_reviewers[\s\S]*(?:downstream )?callers? must not (?:reconstruct|infer) requiredness/i,
     )
     expect(finish).toContain("payload on disk must byte-match the emitted JSON object")
-    expect(finish).toContain("valid returns actually folded into synthesis")
+    expect(finish).toContain("valid returns actually completed")
+    expect(finish).toContain("without accepting their findings into the handoff")
+    expect(finish).toContain("unresolved_obligations")
+    expect(finish).toContain("status-collected.json")
     expect(finish).toMatch(/failed, timed out, or returned malformed output/i)
     expect(finish).toMatch(/Once any reviewer dispatch begins[\s\S]*complete, degraded, and failed/i)
     expect(template).toContain("review_receipt")

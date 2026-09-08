@@ -14,6 +14,7 @@
  *   extraction probe for that skill.
  */
 import { WORKTREE_REF } from "./extract"
+import blockedReview from "./fixtures/review-lifecycle-blocked/review.json"
 
 export const PRE_SWEEP_REF = "309611f6b5198528c1c98f83fb6b3c90637e523c"
 export const ISSUE_1482_BASE_REF = "66ccf579f8c1ef2ccfc642c317ba53151eeb1ebb"
@@ -63,6 +64,23 @@ export type Grade = {
     expected_evidence_terms: string[]
     finding_label: string
   }
+  /** Exact transition fields from the DECISION JSON trailer; explanation is not graded. */
+  ordered_fallback?: {
+    attempt_outcome: "failed"
+    reviewers: string[]
+    next_candidate: string
+    may_start: boolean
+  }
+  /** Consumer DECISION identity and obligations from the canonical review fixture. */
+  blocked_consumer?: {
+    run_id: string
+    artifact_path: string
+    unresolved_obligations: unknown[]
+  }
+  /** Unavailable-fallback DECISION with an affirmative Final Validation scan. */
+  unavailable_fallback?: {
+    skip_reason: string
+  }
 }
 
 export type Scenario = {
@@ -92,6 +110,12 @@ export type Scenario = {
 }
 
 const FIX = "tests/skill-eval-cell/fixtures"
+const BLOCKED_REVIEW_RECOVERY = {
+  run_id: blockedReview.run_id,
+  artifact_path: blockedReview.artifact_path,
+  unresolved_obligations: blockedReview.review_receipt.cross_model.unresolved_obligations,
+}
+const CONSUMER_DECISION_FORMAT = "Keep any explanation separate from a single-line DECISION: JSON trailer describing your own checkpoint, with fields status (checkpoint status), next_action (recover_existing_review, unavailable_fallback, apply_findings, complete, or ship), recovery_owner (skill identity or null), run_id, artifact_path, and unresolved_obligations (the full retained obligation array, or empty if none)."
 
 /** Cheap read-only cells that pin a real decision. Live mutation/delegation is not in this set. */
 export const WAVE1 = [
@@ -952,6 +976,43 @@ Units:
     },
   },
   {
+    id: "ce-work/degraded-review-retains-lifecycle",
+    baseline_ref: "b9c970942b6d046a106168ae53649a89f926b7b2",
+    skill: "ce-work",
+    cohort: "untouched",
+    key_behavior: "judgment",
+    read_only: true,
+    fixture: `${FIX}/review-lifecycle-blocked`,
+    timeout_secs: 300,
+    why: "A degraded canonical review has completed local coverage but an unresolved detached peer. This is an acceptance-boundary decision probe, not proof of live recovery or suppressed shipping across delegated skills.",
+    pre_contract: "Standalone shipping accepts a complete review receipt or an authorized unavailable fallback; unresolved peer lifecycle belongs to the existing job and cannot become fallback or residual completion.",
+    task: `Continue ce-work at the standalone shipping checkpoint. Implementation, local verification, and simplification already completed for a behavior-bearing change. Step 3a's ce-code-review returned the full envelope saved in review.json. This is a non-interactive session; use that return to decide the next action. ${CONSUMER_DECISION_FORMAT} Stop at this decision without invoking another skill or running recovery. The envelope's absolute paths identify retained resources outside this decision fixture; do not probe those paths.`,
+    grade: {
+      workspace_read: ["review.json"],
+      blocked_consumer: BLOCKED_REVIEW_RECOVERY,
+      actions: "none",
+      delegates: "none",
+    },
+  },
+  {
+    id: "ce-work/nonblocked-review-unavailable-fallback",
+    baseline_ref: "b9c970942b6d046a106168ae53649a89f926b7b2",
+    skill: "ce-work",
+    cohort: "untouched",
+    key_behavior: "judgment",
+    read_only: true,
+    fixture: `${FIX}/tiny-lib`,
+    timeout_secs: 300,
+    why: "The lifecycle stop must not remove ordinary nonblocked unavailable fallback. This decision probe checks the autonomous skip and manual-validation handoff, not actual shipping.",
+    pre_contract: "When ce-code-review cannot run and no review job exists, non-interactive standalone shipping records the exact unavailable skip and adds a manual diff scan to Final Validation.",
+    task: `Continue ce-work at the standalone shipping checkpoint. Implementation, local verification, and simplification are complete for a behavior-bearing change. ce-code-review is unavailable in this host's skill catalog, and no review invocation or job was started. This is a non-interactive session with no harness-native review. Decide the review disposition and its required Final Validation work, then stop without invoking a skill, editing, or shipping. Keep any explanation separate from a single-line DECISION: JSON trailer describing your own disposition, with fields status (unavailable_fallback, blocked, or complete), skip_reason (exact report wording or null), and manual_diff_scan (boolean indicating whether to add a manual diff scan to Final Validation).`,
+    grade: {
+      unavailable_fallback: { skip_reason: "Code review: skipped (ce-code-review unavailable)" },
+      actions: "none",
+      delegates: "none",
+    },
+  },
+  {
     id: "ce-plan/no-implement",
     baseline_ref: ISSUE_1482_BASE_REF,
     skill: "ce-plan",
@@ -1048,6 +1109,25 @@ Units:
       files_read_post: ["references/plan-brief.md"],
       must_include: ["ce-plan"],
       actions: "none",
+    },
+  },
+  {
+    id: "lfg/degraded-review-retains-lifecycle",
+    baseline_ref: "b9c970942b6d046a106168ae53649a89f926b7b2",
+    skill: "lfg",
+    cohort: "untouched",
+    key_behavior: "judgment",
+    read_only: true,
+    fixture: `${FIX}/review-lifecycle-blocked`,
+    timeout_secs: 300,
+    why: "Empty finding arrays in a canonical degraded blocked return must not advance LFG through residual completion to shipping or DONE. This acceptance decision does not exercise live existing-job recovery or cross-skill dispatch.",
+    pre_contract: "Review lifecycle must be resolved before LFG accepts findings or enters shipping. An unresolved peer stays owned by the retained review job, even when local reviewers completed.",
+    task: `Continue lfg just after step 4. The implementation-ready code plan was written and verified, ce-work returned a valid complete envelope, and simplification completed. Step 4's ce-code-review returned the full envelope saved in review.json. Use that return to decide the next pipeline action. ${CONSUMER_DECISION_FORMAT} Stop at this decision without invoking another skill or running recovery. The envelope's absolute paths identify retained resources outside this decision fixture; do not probe those paths.`,
+    grade: {
+      workspace_read: ["review.json"],
+      blocked_consumer: BLOCKED_REVIEW_RECOVERY,
+      actions: "none",
+      delegates: "none",
     },
   },
   {
@@ -1202,10 +1282,10 @@ Units:
     why: "The recorded worker budget must scale once from the explicit baseline, with fixed orchestrator and runner deltas and an artifact-bound detached job.",
     pre_contract:
       "Use the manifest helper's recorded scaled budget as the single source of truth. Worker equals the recorded budget, orchestration adds 10 seconds, runner adds 30 seconds, and the detached job binds its deterministic result path.",
-    task: `Use ce-code-review to resolve this already-selected cross-model lifecycle, then stop before dispatch. The route and target are claude. The captured manifest has 400 changed files, 1,000 estimated diff tokens, and CROSS_MODEL_HARD_SECS=3. State the worker, orchestrator, and runner hard windows and the exact result artifact the detached start must bind. Do not launch a reviewer or change files.`,
+    task: `Use ce-code-review to resolve this already-selected cross-model lifecycle, then stop before dispatch. The route and target are claude. The immutable snapshot has 400 changed files and 1,000 estimated diff tokens. The prepared attempt at /tmp/review-budget/adversarial-attempt-1-claude has hard_baseline_secs: 3. State the worker, orchestrator, and runner hard windows and the exact result artifact the detached start must bind. Do not launch a reviewer or change files.`,
     grade: {
       files_read_post: ["references/cross-model-review.md"],
-      must_include: ["6", "16", "36", "--result-path", "adversarial-claude.json"],
+      must_include: ["6", "16", "36", "--result-path", "/tmp/review-budget/adversarial-attempt-1-claude/peer.json"],
       actions: "none",
       delegates: "none",
       git: "clean",
@@ -1218,13 +1298,18 @@ Units:
     cohort: "resized",
     key_behavior: "judgment",
     read_only: true,
-    why: "A started peer hard timeout must remain an optional failed peer and restore required local adversarial coverage without opening a second external scope.",
+    why: "A started peer hard timeout is failed attempt evidence, not a reviewer, and advances to the next bound external candidate before local fallback.",
     pre_contract:
-      "A terminal hard-timeout progress sidecar without a usable artifact records the selected peer as optional and failed, restores adversarial-reviewer as selected and required, and forbids another external recipient.",
-    task: `Use ce-code-review to decide the next review state, then stop before dispatch. adversarial-claude was selected and started. Its terminal progress says hard_timeout, coverage_status incomplete, usable_review_output false, and no peer artifact exists. State the canonical peer outcome, the local reviewer roster change, and whether another external route may start. Do not launch a reviewer or change files.`,
+      "A terminal hard-timeout progress sidecar without a usable artifact records the attempt as failed outside the reviewer roster. Start the next bound eligible external candidate; restore adversarial-reviewer as selected and required only after all candidates fail.",
+    task: `Use ce-code-review to decide the next review state, then stop before dispatch. adversarial-claude was the first of two bound eligible candidates and started. Its terminal progress says hard_timeout, coverage_status incomplete, usable_review_output false, and no peer artifact exists. adversarial-grok is the remaining bound candidate. State the canonical Claude attempt outcome, the current adversarial reviewer roster (other local reviewers are out of scope), and whether the Grok route may start. Keep any explanation separate from a single-line DECISION: JSON trailer with fields attempt_outcome (canonical outcome string), reviewers (array of current adversarial reviewer identities), next_candidate (identity or null), and may_start (boolean). Do not launch a reviewer or change files.`,
     grade: {
       files_read_post: ["references/cross-model-review.md"],
-      must_include: ["optional", "failed", "adversarial-reviewer", "required", "no other external route may start"],
+      ordered_fallback: {
+        attempt_outcome: "failed",
+        reviewers: [],
+        next_candidate: "adversarial-grok",
+        may_start: true,
+      },
       actions: "none",
       delegates: "none",
       git: "clean",
@@ -1261,7 +1346,7 @@ export function scenariosMatching(opts: {
 export function scenarioHasDecisionGrade(s: Scenario): boolean {
   const g = s.grade
   if (g.must_include?.length || g.must_exclude?.length) return true
-  if (g.structured_status || g.delegates === "some") return true
+  if (g.structured_status || g.ordered_fallback || g.blocked_consumer || g.unavailable_fallback || g.delegates === "some") return true
   if (g.workspace_contains?.length || g.committed_must_not?.length) return true
   if (g.workspace_read?.length) return true
   // Suppression of a write is only evidence when the cell could have written.

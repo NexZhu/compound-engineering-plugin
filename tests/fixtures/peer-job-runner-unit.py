@@ -12,6 +12,10 @@ surface:
 - Job-id collision: the atomic os.mkdir claim must regenerate the id on
   collision, with bounded retries.
 """
+import ast
+import ctypes
+from ctypes import wintypes
+import errno
 import importlib.util
 import io
 import json
@@ -198,6 +202,322 @@ class CollisionClaim(unittest.TestCase):
             with self.assertRaises(MOD.RunnerError):
                 MOD.claim_job_dir(jobs_root)
 
+
+class StartMetadataPreclaim(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(prefix="peer-preclaim-")
+        self.addCleanup(root.cleanup)
+        self.root = root.name
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(mock.patch.dict(os.environ, {"CE_PEER_JOBS_ROOT": self.root}))
+        self.stack.enter_context(mock.patch.object(MOD.atexit, "register", self.addCleanup))
+        self.detach = self.stack.enter_context(
+            mock.patch.object(MOD, "detach_supervisor", return_value=True))
+        self.stack.enter_context(mock.patch.object(MOD.shutil, "which", return_value=sys.executable))
+        self.args = MOD.build_parser().parse_args([
+            "start", "--skill", "ce-doc-review", "--run-id", "run1", "--no-sweep",
+            "--label", "review-1", "--input-digest", "digest",
+            "--result-path", "result.json", "--result-sidecar", "sidecar.json",
+        ])
+        self.worker = ["peer-worker", '雪"\\']
+
+    def metadata_size(self):
+        meta = {
+            "job_id": "20260908T120000Z-00000000",
+            "skill": self.args.skill,
+            "run_id": self.args.run_id,
+            "label": self.args.label,
+            "input_digest": self.args.input_digest,
+            "started_at": "2026-09-08T12:00:00Z",
+            "worker_argv": [sys.executable] + self.worker[1:],
+            "result_path": os.path.abspath(self.args.result_path),
+            "result_sidecars": [os.path.abspath(value) for value in self.args.result_sidecar],
+            "attest_result_job_id": self.args.attest_result_job_id,
+            "sweep_enabled": not self.args.no_sweep,
+            "supervision": MOD.cfg(self.args.skill),
+        }
+        return len((json.dumps(meta, indent=2) + "\n").encode())
+
+    def test_oversized_resolved_metadata_never_reaches_claim(self):
+        # Only the fully resolved JSON (absolute paths, escaping, and the fixed
+        # job ID) crosses this boundary; deleting a rejected claim is too late.
+        cap = self.metadata_size() - 1
+        self.assertLess(len(json.dumps(self.worker).encode()), cap)
+        with mock.patch.object(MOD, "META_READ_CAP", cap), mock.patch.object(
+            MOD, "claim_job_dir", side_effect=AssertionError("job claim reached")
+        ) as claim:
+            with self.assertRaisesRegex(MOD.RunnerError, "metadata exceeds"):
+                MOD.cmd_start(self.args, self.worker)
+            claim.assert_not_called()
+        self.detach.assert_not_called()
+
+    def test_exact_cap_accepts_collision_replacement_id(self):
+        jobs_root = os.path.join(self.root, self.args.skill, self.args.run_id, "jobs")
+        first = "20260908T120000Z-00000000"
+        second = "20260908T120000Z-ffffffff"
+        os.makedirs(os.path.join(jobs_root, first), mode=0o700)
+        cap = self.metadata_size()
+        with mock.patch.object(MOD, "META_READ_CAP", cap), mock.patch.object(
+            MOD, "mint_job_id", side_effect=[first, second]
+        ), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(MOD.cmd_start(self.args, self.worker), 0)
+        self.assertEqual(out.getvalue().strip(), second)
+        with open(os.path.join(jobs_root, second, "meta.json"), "rb") as source:
+            metadata = source.read()
+        self.assertEqual(len(metadata), cap)
+        self.assertEqual(json.loads(metadata)["job_id"], second)
+        self.detach.assert_called_once()
+
+    def test_existing_identity_remains_idempotent_for_oversized_retry(self):
+        job_id = "20260908T120000Z-00000000"
+        job_dir = os.path.join(self.root, self.args.skill, self.args.run_id, "jobs", job_id)
+        os.makedirs(job_dir, mode=0o700)
+        MOD.create_exclusive(os.path.join(job_dir, "meta.json"), json.dumps({
+            "job_id": job_id, "label": self.args.label, "input_digest": self.args.input_digest,
+        }).encode())
+        MOD.create_exclusive(os.path.join(job_dir, "status"), b"done\n")
+        with mock.patch.object(MOD, "claim_job_dir") as claim, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(MOD.cmd_start(self.args, ["peer-worker", "x" * MOD.META_READ_CAP]), 0)
+        self.assertEqual(out.getvalue().strip(), job_id)
+        claim.assert_not_called()
+        self.detach.assert_not_called()
+
+
+class WindowsAclUpdate(unittest.TestCase):
+    def setUp(self):
+        # Execute the shipped Windows-only helper on every host; native smoke
+        # separately verifies the actual Win32 mutation and resulting DACL.
+        with open(RUNNER_PATH, encoding="utf-8") as source:
+            tree = ast.parse(source.read())
+        helper = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.FunctionDef) and node.name == "_win_harden_acl")
+        self.api = mock.Mock()
+        self.kernel = mock.Mock()
+        self.verify = mock.Mock(return_value=True)
+        def convert(sddl, revision, out, size):
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = 1234
+            return True
+        def get_dacl(descriptor, present, acl, defaulted):
+            ctypes.cast(present, ctypes.POINTER(wintypes.BOOL))[0] = True
+            ctypes.cast(acl, ctypes.POINTER(ctypes.c_void_p))[0] = 5678
+            return True
+        self.api.ConvertStringSecurityDescriptorToSecurityDescriptorW.side_effect = convert
+        self.api.GetSecurityDescriptorDacl.side_effect = get_dacl
+        self.api.SetSecurityInfo.return_value = 0
+        self.scope = {
+            "ctypes": ctypes, "wintypes": wintypes, "os": os,
+            "_advapi32": self.api, "_kernel32": self.kernel,
+            "_win_identity_sids": lambda: {"S-1-5-21-123"},
+            "_win_private_handle_acl": self.verify,
+            "_SDDL_REVISION_1": 1, "_SE_FILE_OBJECT": 1,
+            "_DACL_SECURITY_INFORMATION": 4,
+            "_PROTECTED_DACL_SECURITY_INFORMATION": 0x80000000,
+        }
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), RUNNER_PATH, "exec"), self.scope)
+
+    def test_handle_update_sets_complete_protected_acl_once_then_verifies(self):
+        self.assertTrue(self.scope["_win_harden_acl"]("unused-path", handle=42))
+        self.api.SetSecurityInfo.assert_called_once()
+        args = self.api.SetSecurityInfo.call_args.args
+        self.assertEqual(args[0].value, 42)
+        self.assertEqual(args[2], 0x80000004)
+        self.assertEqual(args[5].value, 5678)
+        self.api.SetNamedSecurityInfoW.assert_not_called()
+        self.verify.assert_called_once_with(42)
+        self.kernel.LocalFree.assert_called_once()
+
+    def test_failed_update_never_mutates_by_path_or_reports_success(self):
+        self.api.SetSecurityInfo.return_value = 5
+        self.assertFalse(self.scope["_win_harden_acl"]("unused-path", handle=42))
+        self.api.SetSecurityInfo.assert_called_once()
+        self.api.SetNamedSecurityInfoW.assert_not_called()
+        self.verify.assert_not_called()
+        self.kernel.LocalFree.assert_called_once()
+
+    def test_failed_verification_is_not_success(self):
+        self.verify.return_value = False
+        self.assertFalse(self.scope["_win_harden_acl"]("unused-path", handle=42))
+
+
+class WindowsStartLock(unittest.TestCase):
+    def _windows_mocks(self, locking):
+        fake_msvcrt = types.SimpleNamespace(
+            LK_NBLCK=1,
+            LK_UNLCK=2,
+            get_osfhandle=lambda fd: fd,
+            locking=locking,
+        )
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(
+            MOD, "_win_open_start_lock",
+            side_effect=lambda path: os.open(path, os.O_RDWR | os.O_CREAT | MOD.O_BINARY, 0o600),
+            create=True,
+        ))
+        return stack, fake_msvcrt
+
+    def test_windows_start_lock_acquires_hardens_and_releases(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        calls = []
+        hardened = []
+        stack, fake_msvcrt = self._windows_mocks(lambda fd, op, count: calls.append((op, count)))
+        with stack:
+            stack.enter_context(mock.patch.object(MOD, "IS_WINDOWS", True))
+            stack.enter_context(mock.patch.object(MOD, "msvcrt", fake_msvcrt, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_harden_acl", side_effect=lambda path, handle=None: hardened.append((path, handle)) or True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_path", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_handle", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD.os, "write", side_effect=OSError(errno.EACCES, "competing byte lock")))
+            real_stat = MOD.os.stat
+            def metadata_stat(path, *args, **kwargs):
+                result = real_stat(path, *args, **kwargs)
+                if stat_mod.S_ISREG(result.st_mode):
+                    return types.SimpleNamespace(st_mode=result.st_mode, st_dev=0, st_ino=0)
+                return result
+            stack.enter_context(mock.patch.object(MOD.os, "stat", side_effect=metadata_stat))
+            fd = MOD.acquire_start_lock(jobs_root, types.SimpleNamespace(label="review", input_digest="digest"))
+            MOD.release_start_lock(fd)
+        self.assertEqual(hardened[-1], (os.path.join(jobs_root, ".start-locks", MOD.hashlib.sha256(b"review\0digest").hexdigest()), fd))
+        self.assertEqual(calls, [(fake_msvcrt.LK_NBLCK, 1), (fake_msvcrt.LK_UNLCK, 1)])
+
+    def test_windows_start_lock_retries_contention(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        calls = []
+        def locking(fd, op, count):
+            calls.append(op)
+            if op == 1 and calls.count(1) == 1:
+                raise OSError(errno.EACCES, "busy")
+        stack, fake_msvcrt = self._windows_mocks(locking)
+        with stack:
+            stack.enter_context(mock.patch.object(MOD, "IS_WINDOWS", True))
+            stack.enter_context(mock.patch.object(MOD, "msvcrt", fake_msvcrt, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_harden_acl", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_path", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_handle", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD.time, "sleep", return_value=None))
+            fd = MOD.acquire_start_lock(jobs_root, types.SimpleNamespace(label="review", input_digest="digest"))
+            MOD.release_start_lock(fd)
+        self.assertEqual(calls.count(fake_msvcrt.LK_NBLCK), 2)
+
+    def test_windows_start_lock_closes_fd_on_unowned_file(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        stack, fake_msvcrt = self._windows_mocks(lambda fd, op, count: None)
+        real_close = MOD.os.close
+        closed = []
+        with stack:
+            stack.enter_context(mock.patch.object(MOD, "IS_WINDOWS", True))
+            stack.enter_context(mock.patch.object(MOD, "msvcrt", fake_msvcrt, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_harden_acl", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_path", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_handle", return_value=False, create=True))
+            stack.enter_context(mock.patch.object(MOD.os, "close", side_effect=lambda fd: (closed.append(fd), real_close(fd))[1]))
+            with self.assertRaises(MOD.RunnerError):
+                MOD.acquire_start_lock(jobs_root, types.SimpleNamespace(label="review", input_digest="digest"))
+        self.assertEqual(len(closed), 1)
+
+    def test_windows_start_lock_rejects_acl_hardening_failure_before_locking(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        os.mkdir(os.path.join(jobs_root, ".start-locks"))
+        lock_calls = []
+        hardened = []
+        closed = []
+        real_close = MOD.os.close
+        def harden(path, handle=None):
+            hardened.append(path)
+            return len(hardened) == 1
+        stack, fake_msvcrt = self._windows_mocks(lambda fd, op, count: lock_calls.append(op))
+        with stack:
+            stack.enter_context(mock.patch.object(MOD, "IS_WINDOWS", True))
+            stack.enter_context(mock.patch.object(MOD, "msvcrt", fake_msvcrt, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_harden_acl", side_effect=harden, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_path", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_handle", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD.os, "close", side_effect=lambda fd: (closed.append(fd), real_close(fd))[1]))
+            with self.assertRaises(MOD.RunnerError):
+                MOD.acquire_start_lock(jobs_root, types.SimpleNamespace(label="review", input_digest="digest"))
+        self.assertEqual(len(hardened), 2)
+        self.assertTrue(hardened[0].endswith(".start-locks"))
+        self.assertTrue(hardened[1].endswith(os.path.join(".start-locks", MOD.hashlib.sha256(b"review\0digest").hexdigest())))
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(lock_calls, [])
+
+    def test_windows_start_lock_non_contention_error_fails_immediately(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        calls = []
+        def locking(fd, op, count):
+            calls.append(op)
+            raise OSError(errno.EIO, "io failure")
+        stack, fake_msvcrt = self._windows_mocks(locking)
+        with stack:
+            stack.enter_context(mock.patch.object(MOD, "IS_WINDOWS", True))
+            stack.enter_context(mock.patch.object(MOD, "msvcrt", fake_msvcrt, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_harden_acl", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_path", return_value=True, create=True))
+            stack.enter_context(mock.patch.object(MOD, "_win_owns_handle", return_value=True, create=True))
+            with mock.patch.object(MOD.time, "sleep") as sleep:
+                with self.assertRaises(OSError):
+                    MOD.acquire_start_lock(jobs_root, types.SimpleNamespace(label="review", input_digest="digest"))
+        self.assertEqual(calls, [fake_msvcrt.LK_NBLCK])
+        sleep.assert_not_called()
+
+
+
+class StartLockHardening(unittest.TestCase):
+    @unittest.skipIf(IS_WINDOWS, "POSIX mode bits are unavailable")
+    def test_permissive_existing_lock_fails_closed(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        locks_root = os.path.join(jobs_root, ".start-locks")
+        os.makedirs(locks_root)
+        args = types.SimpleNamespace(label="review", input_digest="digest")
+        key = MOD.hashlib.sha256(b"review\0digest").hexdigest()
+        lock_path = os.path.join(locks_root, key)
+        with open(lock_path, "wb") as handle:
+            handle.write(b"\0")
+        os.chmod(lock_path, 0o644)
+        with self.assertRaises(MOD.RunnerError):
+            MOD.acquire_start_lock(jobs_root, args)
+
+    @unittest.skipIf(IS_WINDOWS, "fcntl is POSIX-only")
+    def test_non_contention_lock_error_fails_immediately(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        args = types.SimpleNamespace(label="review", input_digest="digest")
+        lock = mock.Mock(side_effect=OSError(errno.EIO, "io failure"))
+        with mock.patch.object(MOD.fcntl, "flock", lock):
+            with mock.patch.object(MOD.time, "sleep") as sleep:
+                with self.assertRaises(OSError):
+                    MOD.acquire_start_lock(jobs_root, args)
+        sleep.assert_not_called()
+
+    def test_lock_descriptor_is_non_inheritable(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        fd = MOD.acquire_start_lock(jobs_root, types.SimpleNamespace(label="review", input_digest="digest"))
+        try:
+            self.assertFalse(os.get_inheritable(fd))
+        finally:
+            MOD.release_start_lock(fd)
+
+    def test_still_inheritable_descriptor_is_rejected(self):
+        root = tempfile.mkdtemp(prefix="peer-start-lock-")
+        jobs_root = os.path.join(root, "jobs")
+        os.mkdir(jobs_root)
+        with mock.patch.object(MOD.os, "get_inheritable", return_value=True):
+            with self.assertRaises(MOD.RunnerError):
+                MOD.acquire_start_lock(jobs_root, types.SimpleNamespace(label="review", input_digest="digest"))
 
 class SafeTokenAllDots(unittest.TestCase):
     def test_all_dot_tokens_rejected_but_dotted_names_allowed(self):
@@ -1129,6 +1449,368 @@ class WindowsPosixShellResolve(unittest.TestCase):
             ) as resolve:
                 self.assertEqual(MOD._popen_argv(argv), argv)
                 resolve.assert_not_called()
+
+class StaleRunRetention(unittest.TestCase):
+    def test_only_settled_aged_runs_are_removed(self):
+        with tempfile.TemporaryDirectory(prefix="peer-sweep-") as root:
+            old = time.time() - MOD.SWEEP_AGE_SECS - 60
+            states = ("done", "failed", "starting", "running", "unreadable", "never-started")
+            runs = {}
+            for state in states:
+                run = os.path.join(root, state)
+                job = os.path.join(run, "jobs", "job")
+                os.makedirs(job, mode=0o700)
+                if state in MOD.TERMINAL_STATES:
+                    MOD.write_terminal(job, state, "settled")
+                elif state == "starting":
+                    MOD.create_exclusive(os.path.join(job, ".launch-attempted"))
+                elif state == "running":
+                    MOD.create_exclusive(os.path.join(job, "pid"), b"{}")
+                elif state == "unreadable":
+                    MOD.create_exclusive(os.path.join(job, "status"), b"invalid")
+                os.utime(run, (old, old))
+                runs[state] = run
+            MOD.sweep_stale_runs(root, keep=os.path.join(root, "current"))
+            for state, run in runs.items():
+                self.assertEqual(os.path.exists(run), state not in MOD.TERMINAL_STATES, state)
+
+    def test_unreadable_job_discovery_preserves_run(self):
+        with tempfile.TemporaryDirectory(prefix="peer-sweep-") as root:
+            run = os.path.join(root, "old")
+            jobs = os.path.join(run, "jobs")
+            os.makedirs(jobs, mode=0o700)
+            old = time.time() - MOD.SWEEP_AGE_SECS - 60
+            os.utime(run, (old, old))
+            real_scandir = os.scandir
+
+            def unreadable(path):
+                if path == jobs:
+                    raise PermissionError("job discovery denied")
+                return real_scandir(path)
+
+            with mock.patch.object(MOD.os, "scandir", side_effect=unreadable):
+                MOD.sweep_stale_runs(root, keep=os.path.join(root, "current"))
+            self.assertTrue(os.path.isdir(run))
+
+    def test_run_lock_excludes_start_through_discovery_and_deletion(self):
+        with tempfile.TemporaryDirectory(prefix="peer-sweep-") as root:
+            run = os.path.join(root, "old")
+            job = os.path.join(run, "jobs", "job")
+            os.makedirs(job, mode=0o700)
+            MOD.write_terminal(job, "done", "settled")
+            old = time.time() - MOD.SWEEP_AGE_SECS - 60
+            os.utime(run, (old, old))
+            checked = []
+            real_state, real_rmtree = MOD.job_state, MOD.shutil.rmtree
+
+            def assert_start_excluded(phase):
+                with mock.patch.object(MOD.time, "monotonic", side_effect=[0, 31]):
+                    with self.assertRaisesRegex(MOD.RunnerError, "timed out"):
+                        MOD.acquire_start_lock(root, types.SimpleNamespace(label="run", input_digest="old"))
+                checked.append(phase)
+
+            def state(path):
+                assert_start_excluded("discovery")
+                return real_state(path)
+
+            def delete(path):
+                assert_start_excluded("deletion")
+                real_rmtree(path)
+
+            with mock.patch.object(MOD, "job_state", side_effect=state):
+                with mock.patch.object(MOD.shutil, "rmtree", side_effect=delete):
+                    MOD.sweep_stale_runs(root, keep=os.path.join(root, "current"))
+            self.assertEqual(checked, ["discovery", "deletion"])
+            self.assertFalse(os.path.exists(run))
+            fd = MOD.acquire_start_lock(root, types.SimpleNamespace(label="run", input_digest="old"))
+            MOD.release_start_lock(fd)
+
+
+class InterruptedStart(unittest.TestCase):
+    def test_interrupted_parent_recovers_one_unpublished_supervisor(self):
+        self.check_interrupted_start()
+
+    @unittest.skipIf(IS_WINDOWS, "dual default roots are POSIX-only")
+    def test_interrupted_fallback_launch_recovers_after_primary_transition(self):
+        self.check_interrupted_start(default_roots=True)
+
+    def check_interrupted_start(self, default_roots=False):
+        with tempfile.TemporaryDirectory(prefix="peer-interrupted-") as root:
+            runner_path = os.path.join(root, "runner.py")
+            ready = os.path.join(root, "ready")
+            release = os.path.join(root, "release")
+            count = os.path.join(root, "count")
+            with open(RUNNER_PATH, encoding="utf-8") as source:
+                runner_source = source.read()
+            anchor = '    flag = {"reap": False}'
+            self.assertEqual(runner_source.count(anchor), 1)
+            gate = (
+                '    open(os.environ["TEST_READY"], "w").close()\n'
+                '    deadline = time.monotonic() + 15\n'
+                '    while not os.path.exists(os.environ["TEST_RELEASE"]):\n'
+                '        if time.monotonic() >= deadline: raise RuntimeError("test gate expired")\n'
+                '        time.sleep(0.01)\n'
+            )
+            if default_roots:
+                main_anchor = 'if __name__ == "__main__":'
+                self.assertEqual(runner_source.count(main_anchor), 1)
+                runner_source = runner_source.replace(main_anchor,
+                    'DEFAULT_ROOT = os.environ["TEST_PRIMARY"]\n'
+                    'if os.environ.get("TEST_FALLBACK"):\n'
+                    '    _private_root_usable = lambda path: False\n' + main_anchor)
+            with open(runner_path, "w", encoding="utf-8") as target:
+                target.write(runner_source.replace(anchor, gate + anchor))
+            env = {**os.environ, "CE_PEER_JOBS_ROOT": os.path.join(root, "jobs"),
+                   "TEST_READY": ready, "TEST_RELEASE": release,
+                   "CE_PEER_POLL_SECS": "0.05", "CE_PEER_GRACE_SECS": "0.1"}
+            jobs_base = env["CE_PEER_JOBS_ROOT"]
+            if default_roots:
+                env.update(CE_PEER_JOBS_ROOT="", CE_WORK_RUNS_ROOT="", TMPDIR=root,
+                           TEST_PRIMARY=os.path.join(root, "primary"), TEST_FALLBACK="1")
+                jobs_base = os.path.join(root, f"compound-engineering-{MOD._EFFECTIVE_UID}")
+            command = [sys.executable, runner_path]
+            start = ["start", "--skill", "ce-doc-review", "--run-id", "run1",
+                     "--label", "review-1", "--input-digest", "fixed-attempt", "--",
+                     sys.executable, "-c", 'import sys; open(sys.argv[1], "a").write("x")', count]
+            parent = subprocess.Popen(command + start, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            def invoke(*args):
+                return subprocess.run(command + list(args), env=env, capture_output=True, text=True, timeout=10)
+
+            job_id = None
+            try:
+                deadline = time.monotonic() + 10
+                while not os.path.exists(ready) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(os.path.exists(ready), "detached supervisor never reached the gate")
+                parent.kill()
+                parent.communicate(timeout=5)
+                if default_roots:
+                    env.pop("TEST_FALLBACK")
+                recovered = invoke(*start)
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                job_id = recovered.stdout.strip()
+                self.assertTrue(job_id)
+                self.assertEqual(invoke("status", "--skill", "ce-doc-review", job_id).stdout.strip(), "starting")
+                self.assertEqual(invoke("wait", "--skill", "ce-doc-review", "--max-secs", "0.1", job_id).stdout.strip(), "starting")
+                reaped = invoke("reap", "--skill", "ce-doc-review", job_id)
+                self.assertEqual(reaped.returncode, 2)
+                self.assertIn("unresolved launch", reaped.stderr)
+                self.assertEqual(invoke("result", "--skill", "ce-doc-review", job_id, "--terminal").returncode, 2)
+                self.assertFalse(os.path.exists(count))
+                evidence = invoke("status", "--json", "--evidence", "--skill", "ce-doc-review", job_id)
+                self.assertEqual(evidence.returncode, 0, evidence.stderr)
+                row, = json.loads(evidence.stdout)
+                job_dir = os.path.join(jobs_base, "ce-doc-review", "run1", "jobs", job_id)
+                self.assertEqual(row, {
+                    "ref": job_id, "job_dir": job_dir, "state": "starting",
+                    "producer_job_id": job_id, "input_digest": "fixed-attempt",
+                    "run_id": "run1", "result_path": None, "result_sidecars": [],
+                })
+                meta_path = os.path.join(job_dir, "meta.json")
+                with open(meta_path, "rb") as source:
+                    metadata = source.read()
+                # A reserved, not-yet-published launch cannot be ruled out by
+                # unreadable metadata. Neither recovery nor evidence invents
+                # an identity or launches another worker.
+                try:
+                    for invalid in (metadata + b" " * MOD.META_READ_CAP, b"{", b"[]",
+                                    json.dumps({"job_id": "wrong-job"}).encode()):
+                        with open(meta_path, "wb") as target:
+                            target.write(invalid)
+                        blocked = invoke(*start)
+                        self.assertEqual(blocked.returncode, 1, blocked.stderr)
+                        self.assertIn("cannot identify existing job", blocked.stderr)
+                        self.assertEqual(blocked.stdout, "")
+                        evidence = invoke("status", "--json", "--evidence", job_id)
+                        self.assertEqual(evidence.returncode, 1, evidence.stderr)
+                        self.assertEqual(evidence.stdout, "")
+                        self.assertFalse(os.path.exists(count))
+                    self.assertEqual(sorted(os.listdir(os.path.dirname(job_dir))), [".start-locks", job_id])
+                finally:
+                    with open(meta_path, "wb") as target:
+                        target.write(metadata)
+                # A different normal start must not sweep this aged reservation.
+                run_dir = os.path.join(jobs_base, "ce-doc-review", "run1")
+                old = time.time() - MOD.SWEEP_AGE_SECS - 60
+                os.utime(run_dir, (old, old))
+                other = invoke("start", "--skill", "ce-doc-review", "--run-id", "next-run", "--", "missing-peer-worker-for-preflight")
+                self.assertNotEqual(other.returncode, 0)
+                self.assertTrue(os.path.isdir(run_dir))
+                self.assertEqual(invoke(*start).stdout.strip(), job_id)
+                open(release, "w").close()
+                self.assertEqual(invoke("wait", "--skill", "ce-doc-review", "--max-secs", "8", job_id).stdout.strip(), "done")
+                self.assertEqual(invoke(*start).stdout.strip(), job_id)
+                with open(count) as worker_count:
+                    self.assertEqual(worker_count.read(), "x")
+            finally:
+                open(release, "w").close()
+                if parent.poll() is None:
+                    parent.kill()
+                parent.communicate(timeout=5)
+                if job_id:
+                    invoke("wait", "--skill", "ce-doc-review", "--max-secs", "8", job_id)
+                    invoke("reap", "--skill", "ce-doc-review", job_id)
+
+
+@unittest.skipIf(IS_WINDOWS, "dual default roots are POSIX-only")
+class DefaultRootRecovery(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="peer-root-recovery-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = self.temp.name
+        self.primary = os.path.join(self.root, "primary")
+        self.fallback = os.path.join(self.root, "fallback")
+        os.mkdir(self.fallback, 0o700)
+        self.env = {**os.environ, "CE_PEER_JOBS_ROOT": "", "CE_WORK_RUNS_ROOT": "",
+                    "TMPDIR": self.fallback, "TEST_PRIMARY": self.primary,
+                    "CE_PEER_POLL_SECS": "0.05", "CE_PEER_GRACE_SECS": "0.1"}
+        self.wrapper = os.path.join(self.root, "invoke.py")
+        with open(self.wrapper, "w", encoding="utf-8") as target:
+            target.write(f'''import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("runner", {RUNNER_PATH!r})
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+runner.DEFAULT_ROOT = os.environ["TEST_PRIMARY"]
+if os.environ.get("TEST_FALLBACK"):
+    runner._private_root_usable = lambda path: False
+if os.environ.get("TEST_LOCK_ENTERED"):
+    acquire = runner.acquire_start_lock
+    def observed(root, args):
+        if args.label == "cross-root-run":
+            open(os.environ["TEST_LOCK_ENTERED"], "w").close()
+        return acquire(root, args)
+    runner.acquire_start_lock = observed
+if os.environ.get("TEST_READY"):
+    claim = runner.claim_job_dir
+    def gated(root):
+        result = claim(root)
+        open(os.environ["TEST_READY"], "w").close()
+        deadline = time.monotonic() + 10
+        while not os.path.exists(os.environ["TEST_RELEASE"]):
+            if time.monotonic() > deadline: raise RuntimeError("claim gate expired")
+            time.sleep(0.01)
+        return result
+    runner.claim_job_dir = gated
+sys.exit(runner.main(sys.argv[1:]))
+''')
+        self.count = os.path.join(self.root, "count")
+        self.start = ["start", "--skill", "ce-doc-review", "--run-id", "run1",
+                      "--label", "review-1", "--input-digest", "fixed-attempt", "--",
+                      sys.executable, "-c", 'import sys; open(sys.argv[1], "a").write("x")', self.count]
+
+    def invoke(self, *args, env=None):
+        return subprocess.run([sys.executable, self.wrapper, *args], env=env or self.env,
+                              capture_output=True, text=True, timeout=15)
+
+    def wait_file(self, path):
+        deadline = time.monotonic() + 10
+        while not os.path.exists(path) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(os.path.exists(path), path)
+
+    def assert_one_worker(self, job_id):
+        settled = self.invoke("wait", "--skill", "ce-doc-review", "--max-secs", "8", job_id)
+        self.assertEqual(settled.stdout.strip(), "done", settled.stderr)
+        with open(self.count) as source:
+            self.assertEqual(source.read(), "x")
+
+    def test_fallback_launch_recovers_when_primary_becomes_usable(self):
+        first = self.invoke(*self.start, env={**self.env, "TEST_FALLBACK": "1"})
+        self.assertEqual(first.returncode, 0, first.stderr)
+        recovered = self.invoke(*self.start)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(recovered.stdout, first.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.primary, "ce-doc-review", "run1")))
+        self.assert_one_worker(first.stdout.strip())
+
+    def test_opposite_creation_roots_serialize_before_claim(self):
+        ready = os.path.join(self.root, "ready")
+        release = os.path.join(self.root, "release")
+        entered = os.path.join(self.root, "entered")
+        first = subprocess.Popen([sys.executable, self.wrapper, *self.start],
+            env={**self.env, "TEST_FALLBACK": "1", "TEST_READY": ready, "TEST_RELEASE": release},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        second = None
+        try:
+            self.wait_file(ready)
+            second = subprocess.Popen([sys.executable, self.wrapper, *self.start],
+                env={**self.env, "TEST_LOCK_ENTERED": entered},
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.wait_file(entered)
+            self.assertIsNone(second.poll())
+            self.assertFalse(os.path.exists(os.path.join(self.primary, "ce-doc-review", "run1")))
+            open(release, "w").close()
+            out1, err1 = first.communicate(timeout=15)
+            out2, err2 = second.communicate(timeout=15)
+            self.assertEqual(first.returncode, 0, err1)
+            self.assertEqual(second.returncode, 0, err2)
+            self.assertEqual(out1, out2)
+            self.assert_one_worker(out1.strip())
+        finally:
+            open(release, "w").close()
+            for proc in (first, second):
+                if proc is not None:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.communicate(timeout=5)
+
+    def test_ambiguous_roots_and_unreadable_identity_refuse(self):
+        first = self.invoke(*self.start, env={**self.env, "TEST_FALLBACK": "1"})
+        self.assertEqual(first.returncode, 0, first.stderr)
+        job_id = first.stdout.strip()
+        self.assert_one_worker(job_id)
+        fallback_root = os.path.join(self.fallback, f"compound-engineering-{MOD._EFFECTIVE_UID}")
+        metadata = os.path.join(fallback_root, "ce-doc-review", "run1", "jobs", job_id, "meta.json")
+        with open(metadata, "w") as target:
+            target.write("{")
+        blocked = self.invoke(*self.start)
+        self.assertEqual(blocked.returncode, 1, blocked.stderr)
+        self.assertIn("cannot identify existing job", blocked.stderr)
+        os.mkdir(os.path.join(self.primary, "ce-doc-review", "run1"), 0o700)
+        blocked = self.invoke(*self.start)
+        self.assertEqual(blocked.returncode, 1, blocked.stderr)
+        self.assertIn("ambiguous run namespace", blocked.stderr)
+        with open(self.count) as source:
+            self.assertEqual(source.read(), "x")
+
+    def test_inaccessible_candidate_refuses_without_claim(self):
+        os.mkdir(self.primary, 0o700)
+        with mock.patch.dict(os.environ, self.env):
+            with mock.patch.object(MOD, "DEFAULT_ROOT", self.primary):
+                skill_dir = MOD.skill_runs_root("ce-doc-review")
+                MOD.ensure_owned_dirs(self.primary, skill_dir)
+                real_check = MOD._check_owned_dir
+
+                def denied(path, *args, **kwargs):
+                    if path == self.primary:
+                        raise PermissionError("candidate identity inaccessible")
+                    return real_check(path, *args, **kwargs)
+
+                args = types.SimpleNamespace(skill="ce-doc-review", run_id="run1", input_digest="fixed-attempt")
+                with mock.patch.object(MOD, "_check_owned_dir", side_effect=denied):
+                    with self.assertRaisesRegex(PermissionError, "identity inaccessible"):
+                        MOD.acquire_run_namespace(args, skill_dir)
+                self.assertFalse(os.path.exists(os.path.join(skill_dir, "run1")))
+
+    def test_explicit_overrides_keep_attempt_namespaces_isolated(self):
+        for skill, override in (("ce-doc-review", "CE_PEER_JOBS_ROOT"), ("ce-work", "CE_WORK_RUNS_ROOT")):
+            start = list(self.start)
+            start[start.index("--skill") + 1] = skill
+            ids = []
+            for name in ("one", "two"):
+                env = {**self.env, override: os.path.join(self.root, skill + name)}
+                first = self.invoke(*start, env=env)
+                self.assertEqual(first.returncode, 0, first.stderr)
+                recovered = self.invoke(*start, env=env)
+                self.assertEqual(recovered.returncode, 0, recovered.stderr)
+                self.assertEqual(first.stdout, recovered.stdout)
+                job_id = first.stdout.strip()
+                ids.append(job_id)
+                settled = self.invoke("wait", "--skill", skill, "--max-secs", "8", job_id, env=env)
+                self.assertEqual(settled.stdout.strip(), "done", settled.stderr)
+            self.assertNotEqual(*ids)
+
 
 class BinaryRoundTrip(unittest.TestCase):
     """Windows CPython opens os.open() descriptors in CRT *text* mode: writes

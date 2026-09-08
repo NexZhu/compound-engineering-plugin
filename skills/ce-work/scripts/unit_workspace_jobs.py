@@ -311,6 +311,9 @@ def process_evidence(job_dir: str) -> dict:
     elif os.path.lexists(os.path.join(job_dir, "pid")):
         read_private_json(os.path.join(job_dir, "pid"))
         word = "running"
+    elif os.path.lexists(os.path.join(job_dir, ".launch-attempted")):
+        stat_private_file(os.path.join(job_dir, ".launch-attempted"))
+        word = "starting"
     else:
         word = "never-started"
     failure_reason = None
@@ -734,6 +737,8 @@ def cmd_authorize_dispatch(args) -> tuple[str, dict]:
         attempt = find_attempt(unit, attempt_id)
         if unit.get("state") not in {"queued", "authoring"}:
             raise Operational("REFUSED", "dispatch authorization is available only before worker completion")
+        if attempt.get("fallback", {}).get("claimed"):
+            raise Operational("REFUSED", "native fallback already owns implementation; dispatch is not authorized")
         bound_job = attempt.get("job_id")
         if bound_job not in (None, job_id):
             raise Operational("AMBIGUOUS", "attempt is already bound to another job")
@@ -831,7 +836,7 @@ def matching_runner_jobs(run_id: str, unit: dict) -> list[str]:
     validate_private_dir(jobs)
     matches: list[str] = []
     for entry in os.scandir(jobs):
-        if not entry.is_dir(follow_symlinks=False):
+        if entry.name == ".start-locks" or not entry.is_dir(follow_symlinks=False):
             continue
         safe_id(entry.name, "job id")
         validate_private_dir(entry.path)
@@ -963,6 +968,11 @@ def sync_job(run_id: str, unit_id: str) -> dict:
             fallback.setdefault("claimed", None)
             fallback["eligible"] = fallback.get("claimed") is None
             fallback["reason"] = effective_failure_reason
+        elif evidence["process_state"] in {"starting", "running"}:
+            fallback = attempt.setdefault("fallback", {})
+            fallback["eligible"] = False
+            if fallback.get("claimed") is None:
+                fallback["reason"] = None
         changed = (
             prior_state != evidence["process_state"]
             or prior_activity != attempt["activity"]

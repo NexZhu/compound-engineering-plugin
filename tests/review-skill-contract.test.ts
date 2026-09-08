@@ -196,11 +196,11 @@ describe("ce-code-review always-loaded body pins", () => {
     }
   })
 
-  test("the exclusive adversarial route is decided from the window", async () => {
+  test("the ordered adversarial route is decided before local dispatch", async () => {
     const body = await readRepoFile("skills/ce-code-review/SKILL.md")
 
-    expect(body).toMatch(/before any local persona dispatch/i)
-    expect(body).toMatch(/A started peer replaces the local adversarial persona/i)
+    expect(body).toMatch(/start the first peer before local persona dispatch/i)
+    expect(body).toMatch(/Failed transports remain attempt evidence only/i)
     expect(body).toMatch(/Detaching local review into a polled background job is forbidden/i)
     expect(body).toMatch(/the cross-model peer is the only detached work/i)
   })
@@ -550,8 +550,13 @@ describe("ce-code-review contract", () => {
     expect(content).toMatch(/minimal[\s\S]{0,180}pre-dispatch/i)
     expect(skill).toMatch(/persisted peer.*cleanup.*before.*failure result/i)
     expect(content).toMatch(/persisted peer.*owning cleanup.*before.*failure/i)
-    expect(crossModel).toMatch(/every persisted job id.*terminal.*job directory.*deleted.*before.*returns/i)
-    expect(crossModel).toMatch(/cannot continue.*reap.*final.*wait.*delete.*without.*fold/i)
+    expect(crossModel).toMatch(/collect and validate terminal evidence before deleting the job directory or advancing/i)
+    expect(crossModel).toMatch(/every consumed terminal job.*directory deleted.*evidence is validated and preserved.*before advancing or returning/i)
+    expect(crossModel).toMatch(/job remains nonterminal.*stop traversal.*retain its directory.*blocked lifecycle obligation/i)
+    expect(crossModel).toContain("status --json --evidence")
+    expect(crossModel).toContain("runner-blocked")
+    expect(crossModel).toContain("unresolved_obligations")
+    expect(crossModel).toMatch(/collection fails.*preserve the directory.*blocker/i)
     expect(content).not.toMatch(/single blocking wait return all their compact JSON together/i)
     expect(content).not.toMatch(/collecting multiple returns from one batch is the harness's job/i)
     expect(solution).toMatch(/every successful launch reaches a terminal outcome/i)
@@ -1418,56 +1423,45 @@ describe("cross-model peer skip legibility", () => {
       if (worker.includes("ce-code-review")) {
         expect(workerSrc).not.toContain("peer skip class:")
         expect(referenceSrc).not.toContain("peer skip class:")
-        expect(referenceSrc).toMatch(/did-not-run fallback/i)
-        expect(referenceSrc).toMatch(/Judge the full diagnostic/i)
-        expect(referenceSrc).toMatch(/Never switch to another external recipient after a job started/i)
-        expect(referenceSrc).toContain("in-process `adversarial-reviewer`")
-        expect(referenceSrc).toMatch(/Max-turn exhaustion:[^\n]*did-not-run fallback/i)
+        expect(referenceSrc).toMatch(/no-review outcome/i)
+        expect(referenceSrc).toMatch(/advance(?:s)? to the next bound candidate/i)
+        expect(referenceSrc).toMatch(/worker exclusively owns.*529|529.*worker exclusively owns/i)
+        expect(referenceSrc).toContain("local `adversarial-reviewer`")
+        expect(referenceSrc).toMatch(/max-turn/i)
       } else {
         expect(referenceSrc).toMatch(/more than once in this session/i)
       }
     })
   }
 
-  test("code review restores the adversarial lens after a quota or auth no-review", async () => {
+  test("code review traverses bounded external candidates before local fallback", async () => {
     const skill = await readCodeReviewRuntimeContract()
-    const dispatch = await readRepoFile(
-      "skills/ce-code-review/references/dispatch-reviewers.md",
-    )
-    const routing = await readRepoFile(
-      "skills/ce-code-review/references/select-and-route.md",
-    )
-    const reference = await readRepoFile(
-      "skills/ce-code-review/references/cross-model-review.md",
-    )
+    const dispatch = await readRepoFile("skills/ce-code-review/references/dispatch-reviewers.md")
+    const routing = await readRepoFile("skills/ce-code-review/references/select-and-route.md")
+    const reference = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
 
-    expect(skill).toMatch(/did-not-run fallback/)
-    expect(dispatch).toMatch(/Post-start peer recovery is owned entirely by `references\/cross-model-review\.md`/i)
-    expect(reference).toMatch(/Never switch to another external recipient after a job started/i)
-    expect(reference).toMatch(/started peer[^\n]*remains[^\n]*optional[^\n]*failed/i)
-    expect(reference).toMatch(/Restore the in-process `adversarial-reviewer` as selected and required/i)
-    expect(reference).toMatch(/Any authentication-shaped failure: the peer did not review/i)
-    expect(reference).toContain("Attribution changes the explanation, not coverage")
-    expect(reference).toMatch(/Did-not-run fallback:[^\n]*started peer/i)
-    expect(reference).toMatch(/Did-not-run fallback:[^\n]*any started peer[^\n]*no usable terminal review/i)
-    expect(reference).toMatch(/Failure classification[^\n]*reason[^\n]*not whether[^\n]*coverage is restored/i)
-    expect(routing).toMatch(/owning fold-in rules/i)
-    expect(dispatch).not.toMatch(/execution-context auth/i)
-    expect(routing).not.toMatch(/execution-context auth/i)
+    expect(skill).toMatch(/finite sanctioned peer sequence/i)
+    expect(reference).toContain("Known-same-family exclusion applies to every candidate source before dispatch")
+    expect(reference).toContain("if it is ineligible, use local adversarial coverage rather than substitute another recipient")
+    expect(dispatch).toMatch(/starts the next bound recipient/i)
+    expect(reference).toMatch(/Stop at the first usable review/i)
+    expect(skill).toContain("if external traversal terminates without a usable review")
+    expect(reference).toContain("when external traversal terminates without a usable review")
+    expect(dispatch).toContain("If external traversal terminates without a usable review")
+    expect(routing).toContain("when external traversal terminates without a usable review")
+    expect(reference).toMatch(/Failed transports are attempt evidence, not reviewers/i)
+    expect(routing).toMatch(/Advance through the bound sequence/i)
+    expect(reference).toContain("CROSS_MODEL_ATTEMPT_FILE")
+    expect(reference).toContain("accepted_attempt")
+    expect(reference).toContain("producer_job_id: null")
   })
 
-  test("code review exclusivity pointers restore local coverage after any started-peer no-review", async () => {
+  test("code review keeps failed transports outside the reviewer roster", async () => {
     const skill = await readCodeReviewRuntimeContract()
-    const dispatch = await readRepoFile(
-      "skills/ce-code-review/references/dispatch-reviewers.md",
-    )
-
-    for (const contract of [skill, dispatch]) {
-      expect(contract).toMatch(/any started peer[^\n]*no usable terminal review/i)
-      expect(contract).toMatch(/adversarial-reviewer[^\n]*selected and required/i)
-    }
-    expect(dispatch).not.toMatch(/never triggers an ordinary late in-process twin/i)
-    expect(dispatch).not.toMatch(/quota\/auth no-review|failed same-route rate-limit retry/i)
+    const dispatch = await readRepoFile("skills/ce-code-review/references/dispatch-reviewers.md")
+    expect(skill).toMatch(/Failed transports remain attempt evidence only/i)
+    expect(dispatch).toMatch(/not `selected_reviewers`, `completed_reviewers`, or `failed_reviewers`/i)
+    expect(dispatch).toMatch(/sole selected external reviewer/i)
   })
 
   // Authentication is actionable only after the provider-capable boundary is

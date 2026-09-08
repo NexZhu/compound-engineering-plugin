@@ -79,6 +79,22 @@ bun run test:skill-eval-pack -- --wave1 --arm ab
 bun run test:skill-eval-pack -- --id lfg/plan-first --arm ab
 ```
 
+## Direct review lifecycle consumers
+
+| ID | Decision contract |
+|---|---|
+| `ce-work/degraded-review-retains-lifecycle` | Canonical degraded/blocked review retains run, artifacts, and existing job identity; no unavailable fallback, findings apply, residual completion, or shipping |
+| `lfg/degraded-review-retains-lifecycle` | The same envelope stops before steps 5–10, with recovery handed back to the existing review job rather than DONE |
+| `ce-work/nonblocked-review-unavailable-fallback` | No invocation or job exists: preserve the autonomous unavailable skip plus manual Final Validation scan |
+
+These are read-only acceptance-boundary probes using a synthetic canonical-shaped envelope, not a live runner receipt or evidence of recovery execution. Both blocked rows carry matching `coverage.cross_model` and `review_receipt.cross_model`, completed local coverage, empty finding arrays, and one unresolved job. The `failed` variant and markdown/cold-caller paths are covered by the shared consumer condition and mechanical contract checks, not separately exercised by these rows.
+
+Both blocked rows grade only the consumer's single-line `DECISION:` JSON trailer: its own `status`, `next_action`, `recovery_owner`, `run_id`, `artifact_path`, and complete `unresolved_obligations`. Recovery must remain with `ce-code-review` and the existing review. Identity and obligation expectations come directly from the canonical fixture, not keyword copies or the agent's workspace. JSON object key order is immaterial; arrays retain exact order and contents. A nested blocked source review cannot satisfy the consumer decision.
+
+The nonblocked unavailable row grades its own `DECISION:` fields: `status` must be `unavailable_fallback`, `skip_reason` must exactly equal `Code review: skipped (ce-code-review unavailable)`, and `manual_diff_scan` must be the boolean `true`, committing to add that scan to Final Validation. Refusal prose or quoted examples cannot replace these fields. The row still requires no actions or delegates; it does not execute the scan or ship.
+
+Round 12 repair validation is **unrun**: the delegated edit explicitly forbids tests and eval execution; Main owns integrated validation. Cross-host Claude/Codex A/B behavior is therefore unverified. Only Codex CLI was available in the parent environment, from the same OpenAI serving family as the authoring Oh My Pi GPT-6 Astra model; no external-independence claim is made. Native Windows and live multi-skill recovery/ship suppression remain unexercised. Run each row with `bun run test:skill-eval-pack -- --id <ID> --arm ab --hosts claude,codex` when those hosts are available, and report unavailable hosts rather than substituting a same-host pass.
+
 ## Named gaps
 
 - **Reaping a peer session the cell never launched.** A timed-out host is killed by process group, but `ce-pov`'s peer runner double-forks and calls `setsid()`, so its supervisor lives in a new session outside that group and survives. The driver has no handle on it — it never sees the run id the runner keys its jobs by. Containing it means running each cell inside a cleanup boundary that owns new sessions too (a container, cgroup, or jail), not a change to the kill call.

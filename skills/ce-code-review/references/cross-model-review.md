@@ -1,8 +1,8 @@
 # Cross-Model Adversarial Pass
 
-Runs the **adversarial** review through one separately routed model target in a read-only process. The peer receives `references/personas/adversarial-reviewer.md`, owns review of the complete captured tracked change set, and folds into Stage 5 as reviewer `adversarial-<provider>`. It promotes agreement only when `independence_verified: true`; otherwise it remains attributed evidence.
+Runs the adversarial review through a finite ordered set of fixed-route read-only peer attempts. Every route reviews one immutable complete tracked snapshot. Stop at the first usable review. Failed transports are attempt evidence, not reviewers; when external traversal terminates without a usable review, the local `adversarial-reviewer` supplies required coverage. An unresolved current attempt instead returns its separate canonical lifecycle obligation without accepting findings or fallback.
 
-The host resolves and sanctions one route before egress. `scripts/cross-model-review-manifest.mjs` captures an immutable full tracked snapshot and complete manifest. `scripts/cross-model-adversarial-review.sh` validates that capture before egress, applies the route's existing read-only controls, constrains terminal output with the findings-plus-accounting wrapper schema, and publishes only identity- and accounting-validated results. A failed route never switches recipients internally. The exact-529 recovery remains one same-route attempt inside the recorded budget.
+The host owns recipient traversal. The worker never changes recipients internally; exact provider overload 529 retries once on the same route.
 
 ## Gates
 
@@ -32,7 +32,7 @@ Pass `XHOST_HARNESS` as `CROSS_MODEL_HOST_HARNESS` and `XHOST_FAMILY` as the wor
 
 **Checkout egress policy — evaluate first.** Resolve `cross_model_review_mode` under the ordinary-key rule. Valid values are `auto` (default) and `off`; invalid continues to the next layer, then `auto`. When it resolves to `off`, skip before peer resolution, disclosure, or job start unless the user explicitly asked for a cross-model peer for this run. Record `"cross-model pass: disabled by checkout config"` as the exact coverage reason.
 
-Resolve the preference in this order: conversation, `cross_model_peer`, active project instructions, then the first installed attested-different target in `codex -> claude -> grok -> composer`. Cursor-default participates only when explicitly preferred. Same-family exclusion applies to every source.
+Resolve candidates from conversation, `cross_model_peer`, active project instructions, then installed attested-different targets in `codex -> claude -> grok -> composer`. Known-same-family exclusion applies to every candidate source before dispatch. A conversational target pins one recipient; if it is ineligible, use local adversarial coverage rather than substitute another recipient. Configured/default selection may fall through the remaining installed sanctioned candidates. Cursor-default participates only when explicitly preferred.
 
 `CROSS_MODEL_FIXED_ROUTE` accepts exactly these tokens:
 
@@ -48,13 +48,13 @@ The host harness does not choose the Grok route. Target `grok` binds `grok-cli` 
 
 `CROSS_MODEL_PEERS` is an optional egress restriction, not a required approval: when it is set, every recipient must be sanctioned; when it is unset or empty, no recipient is filtered and the pass proceeds after disclosure. Grok through Cursor requires Cursor sanction; `grok` alone never sanctions that intermediary. Retrying the same resolved route retains its existing sanction and disclosure; changing the route or any recipient requires a new resolution, sanction, and disclosure before dispatch. The worker never changes recipients internally.
 
-Resolve `cross_model_model` and `cross_model_effort` under the ordinary config rule. Pass them as `CROSS_MODEL_MODEL_OVERRIDE_TARGET`, `CROSS_MODEL_MODEL_OVERRIDE`, and `CROSS_MODEL_EFFORT_OVERRIDE`. The worker validates route compatibility and never substitutes across families.
+Resolve `cross_model_model` and `cross_model_effort` under the ordinary config rule. Bind each configured override to the preferred resolved target: pass `CROSS_MODEL_MODEL_OVERRIDE_TARGET` with `CROSS_MODEL_MODEL_OVERRIDE`, and `CROSS_MODEL_EFFORT_OVERRIDE_TARGET` with `CROSS_MODEL_EFFORT_OVERRIDE`. Keep those original targets throughout fallback traversal; another target uses its own defaults. Leave both fields of an unset override empty. The worker rejects unbound overrides and incompatible values on the matching target; it never substitutes across families.
 
 Obtain the fixed route's requested tuple from the worker rather than reconstructing it:
 
 ```bash
 SKILL_DIR="<absolute path of the directory containing the ce-code-review SKILL.md you read>";
-CROSS_MODEL_MODEL_OVERRIDE_TARGET="<override-target-or-empty>" CROSS_MODEL_MODEL_OVERRIDE="<override-model-or-empty>" CROSS_MODEL_EFFORT_OVERRIDE="<override-effort-or-empty>" bash "$SKILL_DIR/scripts/cross-model-adversarial-review.sh" --emit-route-receipt "<fixed-route>"
+CROSS_MODEL_MODEL_OVERRIDE_TARGET="<preferred-model-target-or-empty>" CROSS_MODEL_MODEL_OVERRIDE="<override-model-or-empty>" CROSS_MODEL_EFFORT_OVERRIDE_TARGET="<preferred-effort-target-or-empty>" CROSS_MODEL_EFFORT_OVERRIDE="<override-effort-or-empty>" bash "$SKILL_DIR/scripts/cross-model-adversarial-review.sh" --emit-route-receipt "<fixed-route>"
 ```
 
 ## Step 2 — Announce egress
@@ -67,11 +67,7 @@ Pre-dispatch eligibility is based on installed route presence and sanction, not 
 
 Write `adversarial-review-constraints.md` under the run directory. It is at most 32 KiB and contains only host-vetted criteria distilled from active project instructions and conventions. It is additive context for a corroborative peer, not the complete scoped-standards contract. Write `none` when no additional criteria apply. Never copy raw instruction content or user-controlled text into this trusted file. Missing or oversized constraints stop before provider egress.
 
-The manifest helper owns the capture boundary. Its snapshot contains every tracked file at capture time, including unchanged callers and dependencies, plus a private peer-visible `.cross-model-review/manifest.json` and `.cross-model-review/review.diff`. The manifest contains no divisions, path allowlists, exclusions, or retry focus.
-
-Create `adversarial-review-manifest-input.json` under the run directory with the file-write capability, not shell interpolation. Serialize one JSON object containing `version: 1`, the exact Stage 2 `intent`, `base_ref`, fixed `route`, route baseline, and `capture_timeout_secs: 30`. Free prose and repository metadata must never enter a shell command string.
-
-Then run the deterministic helper:
+The manifest helper captures one route-neutral immutable snapshot and complete diff. Create `adversarial-review-manifest-input.json` with the file-write capability, not shell interpolation, containing only `version: 2`, Stage 2 `intent`, `base_ref`, and `capture_timeout_secs: 30`; run `prepare` once.
 
 ```bash
 SKILL_DIR="<absolute path of the directory containing the ce-code-review SKILL.md you read>";
@@ -79,7 +75,15 @@ NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >
 "$NODE" "$SKILL_DIR/scripts/cross-model-review-manifest.mjs" prepare --repo "<repo-root>" --input "<run-dir>/adversarial-review-manifest-input.json" --manifest-out "<run-dir>/adversarial-review-manifest.json" --snapshot-out "<run-dir>/adversarial-review-snapshot" --diff-out "<run-dir>/adversarial-review.diff"
 ```
 
-Use baseline 1200 for idle-guarded routes and the lower grok-cli baseline defined by the current lifecycle contract. A valid explicit `CROSS_MODEL_HARD_SECS` replaces that route baseline before scaling; the helper reads it directly so the recorded budget remains the single source of truth. The helper records the route-resolved bounded budget. Snapshot or manifest failure stops before egress and keeps the local adversarial reviewer.
+For candidate N, create `adversarial-attempt-N-<target>/input.json` with its fixed `route`, the complete Step 1 emitted route receipt as `route_receipt`, and optional route baseline, then run:
+
+```bash
+SKILL_DIR="<absolute path of the directory containing the ce-code-review SKILL.md you read>";
+NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$NODE" ] || { echo "no working Node runtime on PATH" >&2; exit 1; };
+"$NODE" "$SKILL_DIR/scripts/cross-model-review-manifest.mjs" prepare-attempt --snapshot-manifest "<run-dir>/adversarial-review-manifest.json" --input "<attempt-dir>/input.json" --attempt-out "<attempt-dir>/manifest.json"
+```
+
+The attempt manifest owns the route-resolved hard budget and is cryptographically bound to the snapshot manifest. Preserve every successfully prepared candidate: terminal outcomes enter `cross_model.attempts`, and an unresolved current job enters `cross_model.unresolved_obligations`. Any failure that ends external traversal before a job starts — snapshot or attempt preparation, permission denial, or unavailable execution — keeps or restores the local adversarial reviewer. Never record an unprepared candidate.
 
 ## Step 4 — Start the detached peer before local dispatch
 
@@ -90,36 +94,38 @@ The host command-sandbox boundary still applies. Treat `CODEX_SANDBOX_NETWORK_DI
 ```bash
 SKILL_DIR="<absolute path of the directory containing the ce-code-review SKILL.md you read>";
 PY="$(for c in python3 python py; do command -v "$c" >/dev/null 2>&1 && "$c" -c '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$PY" ] || { echo "no working Python 3 interpreter on PATH" >&2; exit 1; };
-BUDGET="$(jq -r '.hard_budget_secs' "<run-dir>/adversarial-review-manifest.json")";
+NODE="$(for c in node nodejs; do command -v "$c" >/dev/null 2>&1 && "$c" -e '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$NODE" ] || { echo "no working Node runtime on PATH" >&2; exit 1; };
+read -r BUDGET ATTEMPT_DIGEST <<EOF
+$("$NODE" "$SKILL_DIR/scripts/cross-model-review-manifest.mjs" attempt-fields --attempt "<attempt-dir>/manifest.json")
+EOF
+[ -n "$BUDGET" ] && [ -n "$ATTEMPT_DIGEST" ] || exit 1;
 echo "peer-deadline-secs=$(( BUDGET + 10 ))";
-CE_PEER_HARD_SECS="$(( BUDGET + 30 ))" "$PY" "$SKILL_DIR/scripts/peer-job-runner.py" start --skill ce-code-review --run-id "<run-id>" --label adversarial --result-path "<run-dir>/adversarial-<target>.json" --result-sidecar "<run-dir>/adversarial-<target>-progress.json" --attest-result-job-id -- env CROSS_MODEL_MANIFEST_FILE="<run-dir>/adversarial-review-manifest.json" CROSS_MODEL_HOST_HARNESS="<host-harness>" CROSS_MODEL_FIXED_ROUTE="<fixed-route>" CROSS_MODEL_MODEL_OVERRIDE_TARGET="<override-target-or-empty>" CROSS_MODEL_MODEL_OVERRIDE="<override-model-or-empty>" CROSS_MODEL_EFFORT_OVERRIDE="<override-effort-or-empty>" bash "$SKILL_DIR/scripts/cross-model-adversarial-review.sh" "<host-serving-family>" "<target>" "<resolved-base-sha>" "<run-dir>"
+CE_PEER_HARD_SECS="$(( BUDGET + 30 ))" "$PY" "$SKILL_DIR/scripts/peer-job-runner.py" start --skill ce-code-review --run-id "<run-id>" --label "adversarial-N" --input-digest "$ATTEMPT_DIGEST" --result-path "<attempt-dir>/peer.json" --result-sidecar "<attempt-dir>/progress.json" --attest-result-job-id -- env CROSS_MODEL_MANIFEST_FILE="<run-dir>/adversarial-review-manifest.json" CROSS_MODEL_ATTEMPT_FILE="<attempt-dir>/manifest.json" CROSS_MODEL_HOST_HARNESS="<host-harness>" CROSS_MODEL_FIXED_ROUTE="<fixed-route>" CROSS_MODEL_MODEL_OVERRIDE_TARGET="<preferred-model-target-or-empty>" CROSS_MODEL_MODEL_OVERRIDE="<override-model-or-empty>" CROSS_MODEL_EFFORT_OVERRIDE_TARGET="<preferred-effort-target-or-empty>" CROSS_MODEL_EFFORT_OVERRIDE="<override-effort-or-empty>" bash "$SKILL_DIR/scripts/cross-model-adversarial-review.sh" "<host-serving-family>" "<target>" "<resolved-base-sha>" "<run-dir>"
 ```
+**Start recovery:** pass `--input-digest <attempt-manifest-sha256>` on `start`. Repeating the identical start fence returns the existing starting, running, or terminal job for the same run ID, label, and digest. The runner reserves that identity before detach on POSIX and Windows. Only a confirmed preflight failure with nothing detached, or a denied start that was never invoked, permits `cross-model-review-manifest.mjs write-no-job --manifest <run-manifest> --attempt <attempt-manifest> --out <attempt-dir>/no-job.json`. Append that helper-produced failed `no_job` attempt and advance without regenerating the snapshot. An interrupted or unacknowledged start is not proof of no job: recover its ID with the identical start, or stop traversal and preserve the run for recovery.
 
-**No-job same-route recovery:** if the first `start` returns no job ID, rerun that exact `start` fence at most once while the original deadline remains. Preserve the same run ID, target, fixed route, model override pair, manifest file, base ref, and hard-budget environment. If the second start also returns no job ID, keep the local adversarial fallback; never start another external scope.
+After local reviewers complete, read status once. For `starting` or `running`, use bounded `wait` slices until terminal or `peer-deadline-secs` elapses, then request `reap` and perform a final bounded wait. An unresolved launch has no safe terminal classification: `reap` returns 2 until its pid is published. If the job remains nonterminal, stop traversal, retain its directory, and report the blocked lifecycle obligation through the canonical receipt below; do not delete it or record `no_job`.
 
-After local reviewers complete, read status once. If running, use bounded `wait` slices until terminal or `peer-deadline-secs` elapses. Do not inspect worker source or runner help during the lifecycle. Every persisted job ID remains a lifecycle obligation until the worker is terminal and its job directory is deleted before the skill returns. If local collection cannot continue, reap the peer, perform a final bounded wait, delete the job directory, and return without fold-in.
+Collect `peer-job-runner.py status --json --evidence --skill ce-code-review <job-id>` unchanged as `<attempt-dir>/status-collected.json`. Obtain the unresolved obligation with `cross-model-review-manifest.mjs runner-blocked --manifest <run-manifest> --attempt <attempt-manifest> --status <attempt-dir>/status-collected.json --job-id <persisted-job-id> --run-id <run-id>`. The helper binds the prepared attempt digest, output paths, and retained job/run identity; ordinary status JSON is not evidence. `state` records the collected observation, not a promise that the job cannot subsequently finish.
+
+A blocked receipt uses `cross_model.status: blocked`, `terminal_reason: null`, the captured `base_sha`, `head_sha`, `branch`, and `full_change_digest`, unchanged terminal failed `attempts` (possibly empty), `accepted_attempt: null`, `accepted_reviewer: null`, and exactly one helper-produced `unresolved_obligations` entry. Preserve completed local reviewer accounting, but accept no findings or fallback reviewer and start no further route. The obligation retains `attempt_number`, `attempt_path`, `attempt_sha256`, route/request identity and budget, `producer_job_id`, `run_id`, `job_dir`, and observed `state`. Recovery belongs to the retained job: use runner `status`, bounded `wait`, and `reap` against its `job_dir`, then collect and validate terminal evidence before deleting that directory. A later terminal observation is not itself collected evidence or permission for fresh dispatch.
+
+For `done`, run `peer-job-runner.py result --skill ce-code-review <job-id>` and persist stdout unchanged as `<attempt-dir>/collected.json`. For a terminal failure, collect `peer-job-runner.py result --skill ce-code-review <job-id> --path <attempt-dir>/progress.json` as `<attempt-dir>/progress-collected.json`. If worker evidence is unavailable, collect `peer-job-runner.py result --skill ce-code-review <job-id> --terminal` unchanged as `<attempt-dir>/terminal-collected.json`, then use `cross-model-review-manifest.mjs runner-failure --manifest <run-manifest> --attempt <attempt-manifest> --terminal <attempt-dir>/terminal-collected.json --job-id <persisted-job-id>` to obtain the failed started attempt. This is runner evidence, not provider output. Collect and validate terminal evidence before deleting the job directory or advancing. If collection fails, preserve the directory and report the blocker. Do not inspect worker source or runner help during the lifecycle.
 
 ## Step 5 — Fold only validated terminal evidence
 
-Read a successful artifact through the runner's verified job-bound `result <job-id>` command and create `adversarial-<provider>-collected.json` in the run directory with exclusive file creation from those exact emitted bytes. For a failed job, read the bounded progress sidecar through the runner's verified `result <job-id> --path <progress-path>` command and create `adversarial-<provider>-progress-collected.json` the same way. The runner binds both reads to its persisted job identity; never accept a self-asserted identity from a direct file read. If the destination already exists or the verified read fails, discard the peer evidence. These collection-owned copies are the only peer evidence the final receipt serializer accepts. Only a collected successful artifact may contribute findings, residual risks, testing gaps, or confidence promotion. Progress, events, heartbeats, usage, and schema-looking partial output are diagnostics only. If collection or terminal validation fails, keep the peer selected but incomplete, record its exact optional failure, restore `adversarial-reviewer` as required, and never reconstruct findings from raw logs.
+Record every terminal external candidate in ordered `cross_model.attempts`. Each entry carries explicit `lifecycle: started | no_job`, its route, budget, immutable identity, outcome, and reason. A started attempt carries its runner job identity and is grounded by runner-collected `collected.json`, `progress-collected.json`, or `terminal-collected.json`; the receipt helper independently binds runner-only failure evidence to that job and the prepared attempt digest. A no-job attempt carries `producer_job_id: null` and is grounded by its prepared attempt manifest plus helper-produced `no-job.json`. Only validated terminal evidence may enter this history; unresolved obligations remain separate.
+Each attempt binds `full_change_digest` to manifest accounting for the complete captured tracked change. Empty findings count as a usable complete review only with complete accounting.
 
-A successful artifact carries route, requested-versus-served identity, attested host and served families, derived independence state, `base_sha`, `head_sha`, branch, and `full_change_digest`; its manifest accounting is recorded as `manifest_accounting`, alongside `hard_budget_secs` and `coverage_status`.
+Every consumed terminal job must have its runner directory deleted after its collected evidence is validated and preserved, before advancing or returning the review. Unresolved jobs and failed collections remain retained under Step 4; accepting a usable review does not discharge cleanup.
 
-- `coverage_status: complete` requires matching immutable identity and complete accounting: every changed manifest path assigned exactly once as directly investigated, with no insufficient-evidence entry. Empty findings mean no additional issues only after complete accounting across the captured change responsibility.
-- `coverage_status: incomplete` is allowed only for explicit insufficient evidence after otherwise valid terminal identity and accounting. Preserve its supported findings, list the insufficient paths, and never describe it as a complete clean review.
-- Missing, duplicate, malformed, or identity-mismatched accounting publishes no findings artifact.
-- A false or absent `independence_verified` may contribute findings but never promotes agreement. Peer findings never grant apply authority.
+A usable result sets `accepted_attempt` to that attempt's one-based history position and `accepted_reviewer: adversarial-<provider>`. The outer cross-model projection matches that accepted attempt; its reviewer is the sole selected external peer. Stop traversal immediately.
 
-If a started peer produces no usable terminal artifact, inspect `out.log` for bounded lines prefixed `peer skip evidence:` and inspect the bounded `adversarial-<provider>-progress.json` sidecar. Judge the full diagnostic and never reconstruct findings from logs. Attribute an account authentication failure only after provider-capable dispatch is positively established; then report the observed failure and login or credential-refresh remediation. Without that proof, login-shaped text describes only the peer's execution context: never report it as the user's account being logged out.
+A no-review result advances to the next bound candidate after cleanup. Authentication, quota, max-turn, hard timeout, malformed output, snapshot mismatch, and accounting mismatch are all no-review outcomes. Diagnose authentication only after provider-capable dispatch. The worker exclusively owns the one same-route retry for exact provider overload 529; the host never restarts that peer.
+Inspect bounded lines prefixed `peer skip evidence:` and the collected progress sidecar as non-finding evidence; never reconstruct findings from logs. Attribute an account authentication failure only after provider-capable dispatch is positively established; then report the observed failure and login or credential-refresh remediation. Without that proof, login-shaped text describes only the peer's execution context; never report it as the user's account being logged out.
 
-- Any authentication-shaped failure: the peer did not review. Attribution changes the explanation, not coverage; use the did-not-run fallback.
-- Session quota or usage-limit exhaustion: the peer did not review; use the did-not-run fallback.
-- Max-turn exhaustion: the peer did not review; use the did-not-run fallback.
-- Exact provider overload 529 retries once on the same route inside the original deadline; the worker exclusively owns the one same-route retry, and the host never restarts that peer.
+If all candidates fail, set `accepted_attempt: null` and `accepted_reviewer: adversarial-reviewer`; the outer projection matches the final external attempt. Dispatch the local reviewer as selected and required, record its terminal outcome in the canonical reviewer roster, and keep every failed external identity out of that roster.
 
-**Did-not-run fallback:** any started peer with no usable terminal review remains selected, optional, and failed. Restore the in-process `adversarial-reviewer` as selected and required, dispatch it through the ordinary local-review contract, and add its outcome before receipt serialization. Failure classification determines the recorded reason, not whether coverage is restored. Never switch to another external recipient after a job started.
-
-Delete the consumed job directory after fold-in or deadline reaping.
 
 ## Trust boundary
 

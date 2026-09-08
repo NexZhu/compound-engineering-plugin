@@ -81,6 +81,8 @@ Without an explicit pipeline, autonomous runs tend to skip planning, treat revie
 
 An invalidating settlement conflict from planning or review stops the pipeline before shipping. Non-halting flagged conflicts become residuals that reach the PR's settled-decisions line.
 
+An unresolved review lifecycle also stops before fixes, residual completion, or shipping: `cross_model.status: blocked` with non-empty `unresolved_obligations` outranks a top-level `degraded` or `failed` status and empty finding lists. LFG retains and reports the unchanged review run ID, artifact path, and full obligations with existing job IDs/directories. Recovery belongs to `ce-code-review` for that existing job, not a fresh review, fallback, or a `DONE` report.
+
 No git remote: commit locally and skip push, PR creation, and CI watch. That is a terminal local-only path, not an error to retry.
 
 `lfg` never launches `/goal` itself. If goal-mode is the right engine, `ce-work` chooses it and must still return control.

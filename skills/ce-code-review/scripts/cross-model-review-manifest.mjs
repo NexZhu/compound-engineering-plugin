@@ -13,15 +13,25 @@ import {
   readlinkSync,
   renameSync,
   rmSync,
+  realpathSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 const DIGEST_PATTERN = /^[0-9a-f]{64}$/
 const ROUTES = new Set(['codex', 'claude', 'grok-cli', 'grok-cursor', 'cursor', 'composer'])
+const ROUTE_IDENTITIES = {
+  codex: ['codex', 'codex'],
+  claude: ['claude', 'claude'],
+  'grok-cli': ['grok', 'grok'],
+  'grok-cursor': ['grok', 'cursor-agent'],
+  cursor: ['cursor', 'cursor-agent'],
+  composer: ['composer', 'cursor-agent'],
+}
 const ZERO_SHA256 = sha256(Buffer.alloc(0))
 
 class CaptureTimeoutError extends Error {
@@ -217,7 +227,7 @@ function indexFileRecord(repo, record, deadline) {
   return { path: record.path, mode: record.mode, kind: 'file', sha256: sha256(bytes), source_oid: record.oid }
 }
 
-function captureIdentity(repo, baseRef, route, baseline, deadline) {
+function captureIdentity(repo, baseRef, deadline) {
   const baseSha = git(repo, ['rev-parse', '--verify', `${baseRef}^{commit}`], { deadline }).toString().trim()
   const headSha = git(repo, ['rev-parse', '--verify', 'HEAD^{commit}'], { deadline }).toString().trim()
   if (!SHA_PATTERN.test(baseSha) || !SHA_PATTERN.test(headSha)) fail('base or head SHA is malformed')
@@ -249,25 +259,19 @@ function captureIdentity(repo, baseRef, route, baseline, deadline) {
   })
   const diff = git(repo, ['diff', '--binary', '--full-index', '--no-ext-diff', '--no-color', baseSha, '--'], { deadline, raw: true })
   const estimatedDiffTokens = Math.ceil(diff.length / 2)
-  const budget = routeBudget(route, changedFiles.length, estimatedDiffTokens, baseline)
   const identity = { base_sha: baseSha, head_sha: headSha, branch, tracked_files: records, changed_files: changedFiles }
   return {
     identity,
     diff,
     estimatedDiffTokens,
-    routeBaselineSecs: budget.route_baseline_secs,
-    hardBudgetSecs: budget.hard_budget_secs,
-    peerDeadlineSecs: budget.peer_deadline_secs,
-    runnerHardSecs: budget.runner_hard_secs,
     fullChangeDigest: sha256(Buffer.from(JSON.stringify(canonical(identity)))),
-    route,
   }
 }
 
 function currentIdentity(options) {
   requireOptions(options, ['repo', 'base'])
   const repo = path.resolve(options.repo)
-  const captured = captureIdentity(repo, options.base, 'claude', 1200, captureDeadline(30))
+  const captured = captureIdentity(repo, options.base, captureDeadline(30))
   return { full_change_digest: captured.fullChangeDigest, changed_paths: captured.identity.changed_files.map((entry) => entry.path) }
 }
 
@@ -387,20 +391,12 @@ function statSafe(file) {
 
 function validateManifest(manifest) {
   object(manifest, 'manifest')
-  if (manifest.version !== 1) fail('manifest version must be 1')
+  if (manifest.version !== 2) fail('manifest version must be 2')
   if (!SHA_PATTERN.test(manifest.base_sha ?? '') || !SHA_PATTERN.test(manifest.head_sha ?? '')) fail('manifest base/head SHA is malformed')
   if (!DIGEST_PATTERN.test(manifest.full_change_digest ?? '') || !DIGEST_PATTERN.test(manifest.diff_sha256 ?? '')) fail('manifest digest is malformed')
   nonempty(manifest.branch, 'manifest.branch')
   nonempty(manifest.intent, 'manifest.intent')
-  if (!ROUTES.has(manifest.route)) fail('manifest route is unsupported')
   integer(manifest.estimated_diff_tokens, 'manifest.estimated_diff_tokens')
-  integer(manifest.hard_budget_secs, 'manifest.hard_budget_secs', { min: 1 })
-  integer(manifest.route_baseline_secs, 'manifest.route_baseline_secs', { min: 1 })
-  integer(manifest.peer_deadline_secs, 'manifest.peer_deadline_secs', { min: 11 })
-  integer(manifest.runner_hard_secs, 'manifest.runner_hard_secs', { min: 31 })
-  if (manifest.peer_deadline_secs !== manifest.hard_budget_secs + 10) fail('manifest peer deadline does not nest over the worker budget')
-  if (manifest.runner_hard_secs !== manifest.hard_budget_secs + 30) fail('manifest runner budget does not nest over the worker budget')
-  if (manifest.hard_budget_secs > 2400) fail('manifest hard_budget_secs exceeds 2400')
   if (!Array.isArray(manifest.tracked_files) || !Array.isArray(manifest.changed_files) || manifest.changed_files.length === 0) fail('manifest inventories are malformed')
   const capture = object(manifest.capture, 'manifest.capture')
   nonempty(capture.captured_at, 'manifest.capture.captured_at')
@@ -422,6 +418,26 @@ function validateManifest(manifest) {
   const identity = { base_sha: manifest.base_sha, head_sha: manifest.head_sha, branch: manifest.branch, tracked_files: tracked, changed_files: changed }
   if (sha256(Buffer.from(JSON.stringify(canonical(identity)))) !== manifest.full_change_digest) fail('manifest full_change_digest does not match identity')
   return manifest
+}
+
+function validateAttempt(value) {
+  const attempt = object(value, 'attempt')
+  if (attempt.version !== 1) fail('attempt version must be 1')
+  if (!ROUTES.has(attempt.route)) fail('attempt route is unsupported')
+  const receipt = object(attempt.route_receipt, 'attempt.route_receipt')
+  const identity = ROUTE_IDENTITIES[attempt.route]
+  if (!identity || receipt.route !== attempt.route || receipt.target !== identity[0] || receipt.harness !== identity[1]) fail('attempt route receipt identity is invalid')
+  nonempty(receipt.model_requested, 'attempt.route_receipt.model_requested')
+  nonempty(receipt.effort_requested, 'attempt.route_receipt.effort_requested')
+  if (typeof receipt.receipt_supported !== 'boolean') fail('attempt.route_receipt.receipt_supported must be boolean')
+  integer(attempt.hard_budget_secs, 'attempt.hard_budget_secs', { min: 1 })
+  integer(attempt.route_baseline_secs, 'attempt.route_baseline_secs', { min: 1 })
+  integer(attempt.peer_deadline_secs, 'attempt.peer_deadline_secs', { min: 11 })
+  integer(attempt.runner_hard_secs, 'attempt.runner_hard_secs', { min: 31 })
+  if (attempt.peer_deadline_secs !== attempt.hard_budget_secs + 10 || attempt.runner_hard_secs !== attempt.hard_budget_secs + 30 || attempt.hard_budget_secs > 2400) fail('attempt budget nesting is invalid')
+  nonempty(attempt.snapshot_manifest_path, 'attempt.snapshot_manifest_path')
+  if (!DIGEST_PATTERN.test(attempt.snapshot_manifest_sha256 ?? '') || !DIGEST_PATTERN.test(attempt.full_change_digest ?? '')) fail('attempt capture digest is malformed')
+  return attempt
 }
 
 function validateFileRecord(value, field) {
@@ -555,9 +571,9 @@ function buildWrapperSchema(findingsSchema) {
 }
 
 function writeProgress(options) {
-  requireOptions(options, ['manifest', 'out', 'terminal-reason', 'elapsed-secs', 'last-activity-age-secs', 'provider', 'route', 'requested-model', 'effort', 'host-serving-family', 'receipt-supported', 'job-id'])
-  const manifest = validateManifest(readJson(options.manifest))
-  if (manifest.route !== options.route) fail('progress route does not match manifest')
+  requireOptions(options, ['manifest', 'attempt', 'out', 'terminal-reason', 'elapsed-secs', 'last-activity-age-secs', 'host-serving-family', 'job-id'])
+  const { manifest, attempt } = validateAttemptBinding(options.manifest, options.attempt)
+  const route = attempt.route_receipt
   const progress = canonical({
     version: 1,
     usable_review_output: false,
@@ -565,37 +581,125 @@ function writeProgress(options) {
     terminal_reason: nonempty(options['terminal-reason'], 'terminal-reason'),
     elapsed_secs: integer(Number(options['elapsed-secs']), 'elapsed-secs'),
     last_peer_activity_age_secs: integer(Number(options['last-activity-age-secs']), 'last-activity-age-secs', { min: -1 }),
-    provider: nonempty(options.provider, 'provider'),
-    route: options.route,
-    requested_model: nonempty(options['requested-model'], 'requested-model'),
+    provider: route.target,
+    route: attempt.route,
+    requested_model: route.model_requested,
     producer_job_id: nonempty(options['job-id'], 'job-id'),
-    effort_requested: nonempty(options.effort, 'effort'),
+    effort_requested: route.effort_requested,
     host_serving_family: nonempty(options['host-serving-family'], 'host-serving-family'),
     serving_family: 'unknown',
     model_actual: 'unverified',
     effort_actual: 'unverified',
-    receipt_supported: options['receipt-supported'] === 'true',
+    receipt_supported: route.receipt_supported,
     independence_verified: false,
     base_sha: manifest.base_sha,
     head_sha: manifest.head_sha,
     branch: manifest.branch,
     full_change_digest: manifest.full_change_digest,
-    hard_budget_secs: manifest.hard_budget_secs,
+    hard_budget_secs: attempt.hard_budget_secs,
   })
   atomicWrite(options.out, `${JSON.stringify(progress)}\n`)
   return progress
 }
+function writeNoJob(options, runnerTerminal = false) {
+  requireOptions(options, runnerTerminal ? ['manifest', 'attempt', 'terminal', 'job-id'] : ['manifest', 'attempt', 'out'])
+  const { manifest, attempt } = validateAttemptBinding(options.manifest, options.attempt, options['bound-manifest'] ?? options.manifest, options['bound-attempt'] ?? options.attempt)
+  let terminal = null
+  if (runnerTerminal) {
+    terminal = object(readJson(options.terminal), 'runner terminal evidence')
+    const attemptDirectory = path.dirname(path.resolve(options['bound-attempt'] ?? options.attempt))
+    if (terminal.version !== 1 || terminal.kind !== 'runner_terminal_failure' || !['failed', 'timeout', 'died-without-result'].includes(terminal.state)) fail('runner terminal evidence must describe a terminal failure')
+    if (terminal.producer_job_id !== nonempty(options['job-id'], 'job-id') || terminal.producer_job_id === 'unverified') fail('runner terminal evidence disagrees with persisted job identity')
+    if (terminal.input_digest !== sha256(readFileSync(options.attempt))) fail('runner terminal evidence disagrees with prepared attempt digest')
+    if (terminal.result_path !== path.join(attemptDirectory, 'peer.json') || !Array.isArray(terminal.result_sidecars) || !terminal.result_sidecars.includes(path.join(attemptDirectory, 'progress.json'))) fail('runner terminal evidence disagrees with bound attempt output paths')
+    nonempty(terminal.reason, 'runner terminal reason')
+  }
+  const identity = ROUTE_IDENTITIES[attempt.route]
+  if (!identity) fail('attempt route identity is unsupported')
+  const route = attempt.route_receipt
+  const evidence = canonical({
+    reviewer: `adversarial-${identity[0]}`,
+    outcome: 'failed',
+    lifecycle: terminal ? 'started' : 'no_job',
+    status: 'incomplete',
+    terminal_reason: terminal ? `runner_${terminal.state}` : 'no_job',
+    base_sha: manifest.base_sha,
+    head_sha: manifest.head_sha,
+    branch: manifest.branch,
+    full_change_digest: manifest.full_change_digest,
+    hard_budget_secs: attempt.hard_budget_secs,
+    route: attempt.route,
+    target: identity[0],
+    harness: identity[1],
+    host_serving_family: 'unknown',
+    serving_family: 'unknown',
+    model_requested: route.model_requested,
+    model_actual: 'unverified',
+    effort_requested: route.effort_requested,
+    effort_actual: 'unverified',
+    receipt_supported: route.receipt_supported,
+    producer_job_id: terminal ? terminal.producer_job_id : null,
+    independence_verified: false,
+    manifest_accounting: { directly_investigated: [], insufficient_evidence: [] },
+  })
+  if (options.out) atomicWrite(options.out, `${JSON.stringify(evidence)}\n`)
+  return evidence
+}
+
+function runnerBlocked(options) {
+  requireOptions(options, ['manifest', 'attempt', 'status', 'job-id', 'run-id'])
+  const boundAttempt = path.resolve(options['bound-attempt'] ?? options.attempt)
+  const { attempt } = validateAttemptBinding(options.manifest, options.attempt, options['bound-manifest'] ?? options.manifest, boundAttempt)
+  const rows = readJson(options.status)
+  if (!Array.isArray(rows) || rows.length !== 1) fail('runner status evidence requires exactly one job')
+  const status = object(rows[0], 'runner status evidence')
+  const jobId = nonempty(options['job-id'], 'job-id')
+  const runId = nonempty(options['run-id'], 'run-id')
+  const attemptDirectory = path.dirname(boundAttempt)
+  const attemptName = /^adversarial-attempt-([1-9][0-9]*)-([a-z]+)$/.exec(path.basename(attemptDirectory))
+  if (!attemptName || attemptName[2] !== attempt.route_receipt.target) fail('blocked attempt directory disagrees with route')
+  if (!['starting', 'running'].includes(status.state)) fail('runner status evidence must be nonterminal')
+  if (status.producer_job_id !== jobId || jobId === 'unverified' || status.run_id !== runId) fail('runner status evidence disagrees with persisted job/run identity')
+  if (status.input_digest !== sha256(readFileSync(options.attempt))) fail('runner status evidence disagrees with prepared attempt digest')
+  if (status.result_path !== path.join(attemptDirectory, 'peer.json') || !Array.isArray(status.result_sidecars) || !status.result_sidecars.includes(path.join(attemptDirectory, 'progress.json'))) fail('runner status evidence disagrees with bound attempt output paths')
+  const jobDirectory = nonempty(status.job_dir, 'runner status job_dir')
+  if (!path.isAbsolute(jobDirectory) || path.basename(jobDirectory) !== jobId || path.basename(path.dirname(jobDirectory)) !== 'jobs' || path.basename(path.dirname(path.dirname(jobDirectory))) !== runId || path.basename(path.dirname(path.dirname(path.dirname(jobDirectory)))) !== 'ce-code-review') fail('runner status evidence job directory disagrees with job/run identity')
+  const python = ['python3', 'python', 'py'].find((command) => spawnSync(command, ['-c', ''], { stdio: 'ignore' }).status === 0)
+  if (!python) fail('no working Python interpreter for retained runner evidence')
+  const runner = path.join(path.dirname(fileURLToPath(import.meta.url)), 'peer-job-runner.py')
+  const observed = spawnSync(python, [runner, 'status', '--json', '--evidence', '--skill', 'ce-code-review', jobDirectory], { encoding: 'utf8', timeout: 10000 })
+  if (observed.status !== 0) fail(`retained runner evidence unavailable: ${observed.stderr?.trim() || observed.error?.message || observed.status}`)
+  const current = JSON.parse(observed.stdout)[0]
+  for (const name of ['job_dir', 'input_digest', 'producer_job_id', 'run_id', 'result_path', 'result_sidecars']) {
+    if (JSON.stringify(canonical(current[name])) !== JSON.stringify(canonical(status[name]))) fail(`retained runner ${name} disagrees with collected evidence`)
+  }
+  return canonical({
+    reviewer: `adversarial-${attempt.route_receipt.target}`,
+    attempt_number: Number(attemptName[1]),
+    attempt_path: boundAttempt,
+    attempt_sha256: status.input_digest,
+    route: attempt.route,
+    target: attempt.route_receipt.target,
+    harness: attempt.route_receipt.harness,
+    hard_budget_secs: attempt.hard_budget_secs,
+    model_requested: attempt.route_receipt.model_requested,
+    effort_requested: attempt.route_receipt.effort_requested,
+    receipt_supported: attempt.route_receipt.receipt_supported,
+    producer_job_id: jobId,
+    run_id: runId,
+    job_dir: jobDirectory,
+    state: status.state,
+  })
+}
+
 
 function prepare(options) {
   requireOptions(options, ['repo', 'input', 'manifest-out', 'snapshot-out', 'diff-out'])
   const repo = path.resolve(options.repo)
   const input = object(readJson(options.input), 'input')
-  const route = nonempty(input.route, 'input.route')
-  if (!ROUTES.has(route)) fail('input.route is unsupported')
-  const environmentBaseline = process.env.CROSS_MODEL_HARD_SECS
-  const baselineOverride = environmentBaseline === undefined || environmentBaseline === ''
-    ? (input.hard_baseline_secs === undefined ? undefined : integer(input.hard_baseline_secs, 'input.hard_baseline_secs', { min: 1 }))
-    : integer(Number(environmentBaseline), 'CROSS_MODEL_HARD_SECS', { min: 1 })
+  const allowedInput = new Set(['version', 'intent', 'base_ref', 'capture_timeout_secs'])
+  if (input.version !== 2) fail('input.version must be 2')
+  if (Object.keys(input).some((name) => !allowedInput.has(name))) fail('input contains unsupported fields')
   const captureTimeoutSecs = input.capture_timeout_secs === undefined ? 30 : integer(input.capture_timeout_secs, 'input.capture_timeout_secs', { min: 1 })
   const deadline = captureDeadline(captureTimeoutSecs)
   const outputs = [options['manifest-out'], options['diff-out'], options['snapshot-out']]
@@ -606,14 +710,13 @@ function prepare(options) {
   const parentStats = lstatSync(snapshotParent)
   if (parentStats.isSymbolicLink()) fail(`output directory must not be a symlink: ${snapshotParent}`)
   try {
-    const captured = captureIdentity(repo, nonempty(input.base_ref, 'input.base_ref'), route, baselineOverride, deadline)
+    const captured = captureIdentity(repo, nonempty(input.base_ref, 'input.base_ref'), deadline)
     copyTrackedTree(repo, options['snapshot-out'], captured.identity.tracked_files, deadline)
     const synthetic = createSyntheticGit(repo, options['snapshot-out'], captured.identity.base_sha, captured.identity.tracked_files, deadline)
     atomicWrite(options['diff-out'], captured.diff)
     const manifest = {
-      version: 1,
+      version: 2,
       intent: nonempty(input.intent, 'input.intent'),
-      route,
       base_sha: captured.identity.base_sha,
       head_sha: captured.identity.head_sha,
       branch: captured.identity.branch,
@@ -622,10 +725,6 @@ function prepare(options) {
       full_change_digest: captured.fullChangeDigest,
       diff_sha256: sha256(captured.diff),
       estimated_diff_tokens: captured.estimatedDiffTokens,
-      hard_budget_secs: captured.hardBudgetSecs,
-      route_baseline_secs: captured.routeBaselineSecs,
-      peer_deadline_secs: captured.peerDeadlineSecs,
-      runner_hard_secs: captured.runnerHardSecs,
       snapshot_path: path.resolve(options['snapshot-out']),
       diff_path: path.resolve(options['diff-out']),
       peer_manifest_path: '.cross-model-review/manifest.json',
@@ -653,6 +752,57 @@ function prepare(options) {
   }
 }
 
+function prepareAttempt(options) {
+  requireOptions(options, ['snapshot-manifest', 'input', 'attempt-out'])
+  const manifestPath = path.resolve(options['snapshot-manifest'])
+  const attemptPath = path.resolve(options['attempt-out'])
+  const runRoot = path.dirname(manifestPath)
+  const attemptDirectory = path.dirname(attemptPath)
+  const manifestStats = lstatSync(manifestPath)
+  const attemptDirectoryStats = lstatSync(attemptDirectory)
+  if (!manifestStats.isFile() || manifestStats.isSymbolicLink()) fail('snapshot manifest must be a regular non-symlink file')
+  if (!attemptDirectoryStats.isDirectory() || attemptDirectoryStats.isSymbolicLink()) fail('attempt directory must be a non-symlink directory')
+  if (path.dirname(attemptDirectory) !== runRoot || !path.basename(attemptDirectory).startsWith('adversarial-attempt-')) fail('attempt output must be in a private attempt directory under the snapshot run')
+  if (statSafe(attemptPath)) fail(`output already exists: ${attemptPath}`)
+  const manifestBytes = readFileSync(manifestPath)
+  const manifest = validateManifest(JSON.parse(manifestBytes.toString('utf8')))
+  const input = object(readJson(options.input), 'input')
+  const allowedInput = new Set(['route', 'hard_baseline_secs', 'route_receipt'])
+  if (Object.keys(input).some((name) => !allowedInput.has(name))) fail('attempt input contains unsupported fields')
+  const route = nonempty(input.route, 'input.route')
+  if (!ROUTES.has(route)) fail('input.route is unsupported')
+  const routeReceipt = object(input.route_receipt, 'input.route_receipt')
+  const baselineOverride = input.hard_baseline_secs === undefined
+    ? undefined
+    : integer(input.hard_baseline_secs, 'input.hard_baseline_secs', { min: 1 })
+  const budget = routeBudget(route, manifest.changed_files.length, manifest.estimated_diff_tokens, baselineOverride)
+  const attempt = validateAttempt({ version: 1, route, route_receipt: routeReceipt, ...budget, snapshot_manifest_path: manifestPath, snapshot_manifest_sha256: sha256(manifestBytes), full_change_digest: manifest.full_change_digest })
+  atomicWrite(attemptPath, `${JSON.stringify(canonical(attempt))}\n`)
+  return attempt
+}
+
+function validateAttemptBinding(manifestPath, attemptPath, boundManifestPath = manifestPath, boundAttemptPath = attemptPath) {
+  const manifestInputStats = lstatSync(manifestPath)
+  const attemptInputStats = lstatSync(attemptPath)
+  if (!manifestInputStats.isFile() || manifestInputStats.isSymbolicLink() || !attemptInputStats.isFile() || attemptInputStats.isSymbolicLink()) fail('attempt binding files must be regular non-symlink files')
+  const boundManifestStats = lstatSync(boundManifestPath)
+  const boundAttemptStats = lstatSync(boundAttemptPath)
+  if (!boundManifestStats.isFile() || boundManifestStats.isSymbolicLink() || !boundAttemptStats.isFile() || boundAttemptStats.isSymbolicLink()) fail('bound attempt files must be regular non-symlink files')
+  const resolvedManifest = realpathSync(manifestPath)
+  const resolvedBoundManifest = realpathSync(boundManifestPath)
+  const resolvedAttempt = realpathSync(attemptPath)
+  const resolvedBoundAttempt = realpathSync(boundAttemptPath)
+  const runRoot = path.dirname(resolvedBoundManifest)
+  const attemptDirectory = path.dirname(resolvedBoundAttempt)
+  const attemptDirectoryStats = lstatSync(attemptDirectory)
+  if (!attemptDirectoryStats.isDirectory() || attemptDirectoryStats.isSymbolicLink() || path.dirname(attemptDirectory) !== runRoot || !path.basename(attemptDirectory).startsWith('adversarial-attempt-')) fail('attempt metadata must stay in its private run directory')
+  const manifestBytes = readFileSync(resolvedManifest)
+  const manifest = validateManifest(JSON.parse(manifestBytes.toString('utf8')))
+  const attempt = validateAttempt(readJson(resolvedAttempt))
+  if (realpathSync(attempt.snapshot_manifest_path) !== resolvedBoundManifest || attempt.snapshot_manifest_sha256 !== sha256(manifestBytes) || attempt.full_change_digest !== manifest.full_change_digest) fail('attempt metadata does not match snapshot manifest')
+  return { manifest, attempt }
+}
+
 function main() {
   const [command, ...rest] = process.argv.slice(2)
   const options = args(rest)
@@ -662,13 +812,25 @@ function main() {
   }
   if (command === 'prepare') {
     const manifest = prepare(options)
-    process.stdout.write(`${JSON.stringify({ status: 'prepared', full_change_digest: manifest.full_change_digest, hard_budget_secs: manifest.hard_budget_secs })}\n`)
+    process.stdout.write(`${JSON.stringify({ status: 'prepared', full_change_digest: manifest.full_change_digest })}\n`)
+    return
+  }
+  if (command === 'prepare-attempt') {
+    const attempt = prepareAttempt(options)
+    process.stdout.write(`${JSON.stringify({ status: 'prepared', route: attempt.route, hard_budget_secs: attempt.hard_budget_secs })}\n`)
+    return
+  }
+  if (command === 'validate-attempt') {
+    requireOptions(options, ['manifest', 'attempt'])
+    validateAttemptBinding(options.manifest, options.attempt, options['bound-manifest'] ?? options.manifest, options['bound-attempt'] ?? options.attempt)
+    process.stdout.write('{"status":"valid"}\n')
     return
   }
   if (command === 'validate') {
     requireOptions(options, ['manifest', 'snapshot', 'diff'])
     const manifest = validateManifest(readJson(options.manifest))
-    validateArtifactLocations(manifest, options.manifest, options.snapshot, options.diff)
+    const boundManifest = options['bound-manifest'] ?? options.manifest
+    validateArtifactLocations(manifest, boundManifest, options.snapshot, options.diff)
     validateSnapshot(manifest, options.snapshot, options.diff, options.manifest)
     process.stdout.write('{"status":"valid"}\n')
     return
@@ -694,6 +856,33 @@ function main() {
     process.stdout.write(`${JSON.stringify({ status: 'written', terminal_reason: progress.terminal_reason })}\n`)
     return
   }
+  if (command === 'write-no-job') {
+    const evidence = writeNoJob(options)
+    process.stdout.write(`${JSON.stringify({ status: 'written', reviewer: evidence.reviewer })}\n`)
+    return
+  }
+  if (command === 'runner-failure') {
+    process.stdout.write(`${JSON.stringify(writeNoJob(options, true))}\n`)
+    return
+  }
+  if (command === 'runner-blocked') {
+    process.stdout.write(`${JSON.stringify(runnerBlocked(options))}\n`)
+    return
+  }
+  if (command === 'attempt-fields') {
+    requireOptions(options, ['attempt'])
+    const attemptStats = lstatSync(options.attempt)
+    if (!attemptStats.isFile() || attemptStats.isSymbolicLink()) fail('attempt must be a regular non-symlink file')
+    const attemptBytes = readFileSync(options.attempt)
+    const attempt = validateAttempt(JSON.parse(attemptBytes.toString('utf8')))
+    process.stdout.write(`${attempt.hard_budget_secs} ${sha256(attemptBytes)}\n`)
+    return
+  }
+  if (command === 'digest') {
+    requireOptions(options, ['input'])
+    process.stdout.write(`${sha256(readFileSync(options.input))}\n`)
+    return
+  }
   if (command === 'budget') {
     requireOptions(options, ['route', 'changed-files', 'estimated-diff-tokens'])
     const changedFiles = integer(Number(options['changed-files']), 'changed-files')
@@ -702,9 +891,8 @@ function main() {
     process.stdout.write(`${JSON.stringify(routeBudget(options.route, changedFiles, estimatedDiffTokens, baseline))}\n`)
     return
   }
-  fail('supported commands: prepare, validate, build-schema, validate-result, current-identity, write-progress, budget')
+  fail('supported commands: prepare, prepare-attempt, validate, validate-attempt, build-schema, validate-result, current-identity, write-progress, write-no-job, runner-failure, runner-blocked, attempt-fields, digest, budget')
 }
-
 try {
   main()
 } catch (error) {

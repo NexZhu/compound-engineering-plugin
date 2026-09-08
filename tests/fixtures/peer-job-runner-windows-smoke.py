@@ -21,6 +21,8 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+from concurrent.futures import ThreadPoolExecutor
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -150,6 +152,124 @@ class WindowsPeerJobSmoke(unittest.TestCase):
         self.assertEqual(reaped.returncode, 0, reaped.stderr)
         # Second reap is a safe no-op.
         self.assertEqual(self._run(["reap", job_id]).returncode, 0)
+
+    def _acl(self, path):
+        powershell = os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"),
+            "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+        )
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command",
+             "$ErrorActionPreference='Stop'; "
+             "$a=Get-Acl -LiteralPath $env:CE_TEST_ACL_PATH; "
+             "$r=@($a.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]) | "
+             "ForEach-Object { @{sid=$_.IdentityReference.Value; inherited=$_.IsInherited; "
+             "type=[string]$_.AccessControlType; rights=[int]$_.FileSystemRights} }); "
+             "@{protected=$a.AreAccessRulesProtected; rules=$r; sddl=$a.Sddl} | ConvertTo-Json -Depth 4"],
+            env={**self.env, "CE_TEST_ACL_PATH": path},
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_digest_start_replaces_explicit_broad_lock_acls(self):
+        locks_root = os.path.join(self.root, "ce-doc-review", "digest-run", "jobs", ".start-locks")
+        os.makedirs(locks_root)
+        lock_path = os.path.join(locks_root, MOD.hashlib.sha256(b"review\0digest").hexdigest())
+        with open(lock_path, "wb"):
+            pass
+        icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
+        for exposed in (locks_root, lock_path):
+            seeded = subprocess.run(
+                [icacls, exposed, "/grant:r", "*S-1-1-0:F"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(seeded.returncode, 0, seeded.stderr)
+            self.assertTrue(any(
+                rule["sid"] == "S-1-1-0" and not rule["inherited"]
+                for rule in self._acl(exposed)["rules"]
+            ))
+        marker = os.path.join(self.root, "digest-worker.txt")
+        worker = [sys.executable, "-c", f"open({marker!r}, 'w').write('ok')"]
+        args = [
+            "start", "--skill", "ce-doc-review", "--run-id", "digest-run",
+            "--label", "review", "--input-digest", "digest", "--", *worker,
+        ]
+        first = self._run(args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        second = self._run(args)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(second.stdout.strip(), first.stdout.strip())
+        allowed = set(MOD._win_identity_sids()) | {"S-1-5-18", "S-1-5-32-544"}
+        for secured in (locks_root, lock_path):
+            acl = self._acl(secured)
+            self.assertTrue(acl["protected"])
+            self.assertEqual({rule["sid"] for rule in acl["rules"]}, allowed)
+            for rule in acl["rules"]:
+                self.assertFalse(rule["inherited"])
+                self.assertEqual(rule["type"], "Allow")
+                self.assertEqual(rule["rights"], 0x1F01FF)
+        waited = self._run(["wait", "--max-secs", "30", first.stdout.strip()])
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertEqual(waited.stdout.strip(), "done")
+
+    def test_failed_handle_acl_update_preserves_private_dacl(self):
+        path = os.path.join(self.root, "private-lock")
+        fd = MOD._win_open_start_lock(path)
+        try:
+            handle = MOD.msvcrt.get_osfhandle(fd)
+            self.assertTrue(MOD._win_harden_acl(path, handle=handle))
+            before = self._acl(path)
+            with mock.patch.object(MOD._advapi32, "SetSecurityInfo", return_value=5) as setter:
+                self.assertFalse(MOD._win_harden_acl(path, handle=handle))
+                setter.assert_called_once()
+            self.assertEqual(self._acl(path), before)
+            self.assertTrue(MOD._win_private_handle_acl(handle))
+        finally:
+            os.close(fd)
+
+    def test_open_lock_prevents_rename_and_delete_until_release(self):
+        path = os.path.join(self.root, "held-lock")
+        moved = os.path.join(self.root, "moved-lock")
+        fd = MOD._win_open_start_lock(path)
+        try:
+            competitor = MOD._win_open_start_lock(path)
+            os.close(competitor)
+            for hardened in (False, True):
+                if hardened:
+                    self.assertTrue(MOD._win_harden_acl(path, handle=MOD.msvcrt.get_osfhandle(fd)))
+                for mutate in (lambda: os.rename(path, moved), lambda: os.unlink(path)):
+                    with self.assertRaises(OSError) as raised:
+                        mutate()
+                    self.assertEqual(raised.exception.winerror, 32)
+        finally:
+            os.close(fd)
+        os.rename(path, moved)
+        os.unlink(moved)
+
+
+    def test_concurrent_first_digest_starts_reuse_one_job(self):
+        args = [
+            "start", "--skill", "ce-doc-review", "--run-id", "concurrent-run",
+            "--label", "review", "--input-digest", "digest", "--",
+            sys.executable, "-c", "import time; time.sleep(1)",
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: self._run(args), range(4)))
+        for result in results:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        jobs = {result.stdout.strip() for result in results}
+        self.assertEqual(len(jobs), 1)
+        job = jobs.pop()
+        self.assertTrue(job)
+        waited = self._run(["wait", "--max-secs", "30", job])
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertEqual(waited.stdout.strip(), "done")
+        lock_path = os.path.join(
+            self.root, "ce-doc-review", "concurrent-run", "jobs", ".start-locks",
+            MOD.hashlib.sha256(b"review\0digest").hexdigest(),
+        )
+        self.assertEqual(os.stat(lock_path).st_size, 0)
 
     def test_detach_survival_past_start_call(self):
         marker = os.path.join(self.root, "still-writing.txt")

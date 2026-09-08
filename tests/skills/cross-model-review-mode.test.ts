@@ -10,16 +10,16 @@ const read = (p: string) => readFileSync(path.join(repoRoot, p), "utf8")
 // resolution or any dispatch, in both consumers, and be documented wherever
 // ordinary CE config keys are documented.
 describe("cross_model_review_mode egress gate", () => {
-  const references = [
-    "skills/ce-code-review/references/cross-model-review.md",
-    "skills/ce-doc-review/references/cross-model-review.md",
-  ]
+  const resolutionMarkers: Record<string, string> = {
+    "skills/ce-code-review/references/cross-model-review.md": "Resolve candidates from conversation",
+    "skills/ce-doc-review/references/cross-model-review.md": "Resolve the preference in this order",
+  }
 
-  for (const ref of references) {
+  for (const [ref, resolutionMarker] of Object.entries(resolutionMarkers)) {
     test(`${ref} gates the automatic pass on cross_model_review_mode before peer resolution`, () => {
       const content = read(ref)
       const gate = content.indexOf("cross_model_review_mode")
-      const resolution = content.indexOf("Resolve the preference in this order")
+      const resolution = content.indexOf(resolutionMarker)
       expect(gate).toBeGreaterThan(-1)
       expect(resolution).toBeGreaterThan(-1)
       expect(gate).toBeLessThan(resolution)

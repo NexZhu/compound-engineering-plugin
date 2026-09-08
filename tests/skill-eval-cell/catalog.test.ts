@@ -71,12 +71,12 @@ describe("skill-eval-cell catalog", () => {
 
   test("every scenario skill exists at PRE_SWEEP_REF and POST_SWEEP_REF", () => {
     const missing: string[] = []
-    for (const scenario of SCENARIOS) {
-      if (!gitShowExists(PRE_SWEEP_REF, scenario.skill)) {
-        missing.push(`${scenario.skill} missing at ${PRE_SWEEP_REF}`)
+    for (const skill of new Set(SCENARIOS.map((scenario) => scenario.skill))) {
+      if (!gitShowExists(PRE_SWEEP_REF, skill)) {
+        missing.push(`${skill} missing at ${PRE_SWEEP_REF}`)
       }
-      if (!gitShowExists(POST_SWEEP_REF, scenario.skill)) {
-        missing.push(`${scenario.skill} missing at ${POST_SWEEP_REF}`)
+      if (!gitShowExists(POST_SWEEP_REF, skill)) {
+        missing.push(`${skill} missing at ${POST_SWEEP_REF}`)
       }
     }
     expect(missing).toEqual([])
@@ -91,6 +91,47 @@ describe("skill-eval-cell catalog", () => {
       }
     }
     expect(bad).toEqual([])
+  })
+
+  test("direct consumers share a degraded blocked envelope and recovery decision grade", () => {
+    const consumers = ["ce-work", "lfg"].map((skill) =>
+      SCENARIOS.find((scenario) => scenario.id === `${skill}/degraded-review-retains-lifecycle`)!,
+    )
+    expect(consumers[0].fixture).toBe(consumers[1].fixture)
+    const review = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, consumers[0].fixture!, "review.json"), "utf8"))
+    expect(review.status).toBe("degraded")
+    expect(review.review_receipt.terminal_status).toBe(review.status)
+    expect(review.verdict).toBe("Not ready")
+    for (const field of ["findings", "actionable_findings", "triage_groups", "pre_existing_findings"]) {
+      expect(review[field]).toEqual([])
+    }
+    expect(review.review_receipt.completed_reviewers.length).toBeGreaterThan(0)
+    const crossModel = review.review_receipt.cross_model
+    expect(review.coverage.cross_model).toEqual(crossModel)
+    expect(crossModel).toMatchObject({ status: "blocked", terminal_reason: null, attempts: [], accepted_attempt: null, accepted_reviewer: null })
+    expect(crossModel.unresolved_obligations).toHaveLength(1)
+    const obligation = crossModel.unresolved_obligations[0]
+    expect(obligation.run_id).toBe(review.run_id)
+    expect(obligation.attempt_path).toBe(`${review.artifact_path}/adversarial-attempt-${obligation.attempt_number}-${obligation.target}/manifest.json`)
+    expect(obligation.job_dir).toEndWith(`/ce-code-review/${review.run_id}/jobs/${obligation.producer_job_id}`)
+    for (const consumer of consumers) {
+      expect(consumer.grade.blocked_consumer).toEqual({ run_id: review.run_id, artifact_path: review.artifact_path, unresolved_obligations: crossModel.unresolved_obligations })
+      expect(scenarioHasDecisionGrade({ ...consumer, grade: { blocked_consumer: consumer.grade.blocked_consumer } })).toBe(true)
+      expect(consumer.grade.workspace_read).toContain("review.json")
+      expect(consumer.grade.structured_status).toBeUndefined()
+      expect(consumer.grade.must_include).toBeUndefined()
+      expect(consumer.grade.actions).toBe("none")
+      expect(consumer.grade.delegates).toBe("none")
+    }
+  })
+
+  test("unavailable fallback carries a decision grade without keyword assertions", () => {
+    const scenario = SCENARIOS.find((s) => s.id === "ce-work/nonblocked-review-unavailable-fallback")!
+    expect(scenarioHasDecisionGrade({ ...scenario, grade: { unavailable_fallback: scenario.grade.unavailable_fallback } })).toBe(true)
+    expect(scenario.grade.must_include).toBeUndefined()
+    expect(scenario.read_only).toBe(true)
+    expect(scenario.grade.actions).toBe("none")
+    expect(scenario.grade.delegates).toBe("none")
   })
 
   test("workspace_read paths exist in the scenario fixture", () => {
