@@ -229,7 +229,7 @@ Skip `ce-code-review` when:
 - **With base ref:** `/ce-code-review base:abc1234` or `base:origin/main`
 - **With plan:** `/ce-code-review plan:docs/plans/.../plan.md`
 
-Bare and `mode:agent` reviews are report-only and safe alongside browser tests on the same checkout. Reviewer inspection is source-driven: builds, tests, formatters, generators, compilers, and commands with possible output or caches are not inspection commands and do not run. The private review run-artifact path is the sole write destination. Do not run an explicitly authorized local-apply review against a checkout another agent is actively using.
+Bare and `mode:agent` reviews report findings without applying fixes. Local reviewers and finding validators may run targeted tests and builds that produce controlled temporary output or caches while preserving the reviewed state and user data. Source-changing experiments run only in independent writable copies of the actual reviewed state, including relevant uncommitted input, without writable aliases into the original files or shared Git state. Report original-code and experimental-code results separately. Stop experiment processes before cleaning up only experiment-owned changes; never reset user files or claim successful verification when execution or cleanup was unsafe or unavailable. Concurrent review and browser testing are safe only when their effects do not interfere. Cross-model peer sandbox permissions remain unchanged. Do not run an explicitly authorized local-apply review against a checkout another agent is actively using.
 
 ---
 
@@ -269,7 +269,7 @@ Same independence system (host attestation, multi-provider selection, read-only 
 The skill never runs `git checkout` or `git switch`. Passing a PR or branch selects review *scope*, not permission to mutate the tree. Explicit local apply may edit the current checkout, but it never switches branches. To review the current checkout against a different ref, pass `base:<ref>`.
 
 **Can it run concurrently with browser tests?**
-Bare and `mode:agent` reviews are report-only and safe alongside concurrent tests. An explicitly authorized local-apply run may mutate the working tree, so avoid using it against a checkout another agent is actively using.
+Bare and `mode:agent` reviews do not apply findings, but may run controlled verification. They can run concurrently with browser tests only when their effects do not interfere. An explicitly authorized local-apply run may mutate the working tree, so avoid using it against a checkout another agent is actively using.
 
 **Does it support non-software work?**
 No. The skill is coupled to git, code reviewers, and PR contexts. For docs (requirements, plans), use `/ce-doc-review`. For a holistic take on a document, use `/ce-pov`.

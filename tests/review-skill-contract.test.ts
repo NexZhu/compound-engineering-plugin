@@ -171,7 +171,8 @@ describe("ce-code-review always-loaded body pins", () => {
 
     expect(body).toMatch(/Never push, open PRs, or file tickets/i)
     expect(body).toMatch(/Never run `gh pr checkout`/i)
-    expect(body).toMatch(/never mutates the tree/i)
+    expect(body).toMatch(/`mode:agent` never applies fixes/i)
+    expect(body).toMatch(/report-only[^\n]*controlled verification/i)
     expect(body).toMatch(/Entering the apply stage requires `apply:local`/i)
     expect(body).toContain("Never use `AskUserQuestion`")
   })
@@ -272,8 +273,8 @@ describe("ce-code-review contract", () => {
     expect(content).toContain('"status": "complete"')
     expect(content).toContain("review.json")
 
-    // Report-only is the default; mutation requires separate, explicit authority.
-    expect(content).toMatch(/never mutates the tree/i)
+    // Report-only forbids applying fixes, not controlled verification writes.
+    expect(content).toMatch(/`mode:agent` never applies fixes/i)
     expect(content).toMatch(/default.{0,40}report-only/i)
     expect(content).toMatch(/explicit (user )?request.{0,40}(apply|fix)|explicit.{0,40}(apply|fix).{0,40}request/i)
 
@@ -623,11 +624,11 @@ describe("ce-code-review contract", () => {
     expect(content).toMatch(/validator infrastructure failure/i)
     expect(content).not.toMatch(/A foreground Agent call is the wait/i)
 
-    // Validator template exists and is read-only
+    // Validator independence and report-only authority survive controlled verification.
     expect(validatorTemplate).toMatch(/validator is independent|independent validation gate/i)
     expect(validatorTemplate).toMatch(/Eight findings is the normal cap/i)
     expect(validatorTemplate).toMatch(/expand that same batch.*every surviving P0\/P1/i)
-    expect(validatorTemplate).toMatch(/read-only tools|Do not edit, commit, push, or mutate files/i)
+    expect(validatorTemplate).toMatch(/Do not apply fixes/i)
     expect(validatorTemplate).toContain('"validated": true | false')
     expect(validatorTemplate).toMatch(/predates and is unaffected by this diff/i)
     expect(validatorTemplate).toMatch(/surrounding code handles it/i)
@@ -635,7 +636,7 @@ describe("ce-code-review contract", () => {
     expect(validatorTemplate).toMatch(/Do not invent new findings/i)
   })
 
-  test("review inspection cannot create checkout artifacts", async () => {
+  test("local review permits controlled verification while preserving reviewed state", async () => {
     const paths = [
       "skills/ce-code-review/references/dispatch-reviewers.md",
       "skills/ce-code-review/references/subagent-template.md",
@@ -645,25 +646,39 @@ describe("ce-code-review contract", () => {
     ]
     const contents = await Promise.all(paths.map(readRepoFile))
     const dispatch = contents[0]
+    const reviewer = contents[1]
     const scope = contents[4]
 
+    // c52bc776's command bans protected review convergence. State preservation now
+    // decides execution safety; artifact publication is not a ban on verification.
     for (const content of contents) {
-      expect(content).toMatch(/no writes anywhere except|no writes anywhere|one permitted write/i)
-      expect(content).toMatch(/builds, tests, formatters, generators, compilers/i)
-      expect(content).toMatch(/uncertain whether a command writes.*do not run it/i)
+      expect(content).toMatch(/targeted tests[^.]*builds[^.]*may[^.]*temporary[^.]*caches/i)
+      expect(content).toMatch(/source-changing experiments[^.]*only[^.]*independent writable[^.]*accurately[^.]*reviewed state/i)
+      expect(content).toMatch(/relevant staged and unstaged input/i)
+      expect(content).toMatch(/no writable aliases[^.]*original files[^.]*shared Git state/i)
+      expect(content).toMatch(/preserve[^.]*tracked[^.]*staged[^.]*untracked[^.]*ignored[^.]*branch[^.]*HEAD/i)
+      expect(content).toMatch(/stop[^.]*processes before[^.]*cleanup/i)
+      expect(content).toMatch(/cleanup[^.]*only[^.]*experiment-owned/i)
+      expect(content).toMatch(/uncertain ownership or concurrent changes[^.]*destructive cleanup/i)
+      expect(content).toMatch(/never reset user files/i)
+      expect(content).toMatch(/unmodified-code evidence[^.]*experimental-code evidence/i)
+      expect(content).toMatch(/host permissions[^.]*external-effect[^.]*remote-ref[^.]*unchanged/i)
+      expect(content).toMatch(/unsafe[^.]*unavailable[^.]*source-based evidence[^.]*verification limitation/i)
+      expect(content).toMatch(/do not apply fixes/i)
+      expect(content).not.toMatch(/no writes anywhere|one permitted write|ONE write operation|Only the supplied run-artifact path may be written/i)
+      expect(content).not.toMatch(/builds, tests, formatters, generators, compilers|commands with possible output or caches are forbidden/i)
+      expect(content).not.toMatch(/uncertain whether a command writes[^.]*do not run it|Do not edit, commit, push, or (?:modify any|mutate) files/i)
     }
-    expect(contents[1]).toMatch(/Only the supplied run-artifact path may be written/i)
-    expect(contents[1]).not.toMatch(/redirected outside the checkout/i)
-    expect(contents.join("\n")).toMatch(/go build \.\/cmd\/mock-upstream|commands with possible output or caches are forbidden/i)
+    expect(reviewer).toMatch(/only report artifact[^.]*supplied path/i)
+    expect(reviewer).toMatch(/no Run ID[^\n]*skip[^\n]*artifact publication/i)
+    expect(reviewer).not.toMatch(/do not attempt any file write/i)
     for (const route of ["agent-native-reviewer", "learnings-researcher", "deployment-verification-agent"]) {
       expect(dispatch).toContain(route)
     }
-    expect(dispatch).toMatch(/generic conditional local prompt assets[\s\S]*append the exact read-only command boundary/i)
-    expect(dispatch).toMatch(/deployment-verification-agent[\s\S]*append that same read-only command boundary/i)
+    expect(dispatch).toMatch(/generic conditional local prompt assets[\s\S]*append the exact controlled-verification boundary/i)
+    expect(dispatch).toMatch(/deployment-verification-agent[\s\S]*append that same controlled-verification boundary/i)
     expect(dispatch).toMatch(/do not load `subagent-template\.md`/i)
-    expect(scope).toMatch(/Trivial-PR judgment[\s\S]*no writes anywhere/i)
-    expect(scope).toMatch(/no builds, tests, formatters, generators, compilers/i)
-    expect(scope).toMatch(/uncertain whether a command writes, do not run it/i)
+    expect(scope).toMatch(/Trivial-PR judgment[\s\S]*include the following controlled-verification boundary in its prompt/i)
   })
 
   test("Stage 5c requires explicit local-apply authority and mode:agent is always report-only", async () => {
@@ -989,8 +1004,8 @@ describe("ce-code-review contract", () => {
       expect(content).not.toMatch(/^tools:/m)
     }
 
-    expect(skill).toContain("The one permitted write is saving their full analysis")
-    expect(template).toContain("This is the ONE write operation you are permitted to make")
+    expect(skill).toMatch(/Report publication follows the run-artifact output contract/i)
+    expect(template).toMatch(/only report artifact[^.]*supplied path/i)
   })
 
   test("data-migration reviewer consolidates schema drift and migration safety", async () => {

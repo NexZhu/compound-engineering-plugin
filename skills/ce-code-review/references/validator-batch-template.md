@@ -19,7 +19,9 @@ Do not let one valid or invalid finding influence another. Do not invent new fin
 {scope_mode_and_remote_refs}
 </scope-context>
 
-For local-aligned scope, inspect the cited files, callers, guards, project contracts, and targeted history with read-only tools. Inspection commands must perform no writes anywhere. Builds, tests, formatters, generators, compilers, and other commands with possible output or caches are forbidden. If uncertain whether a command writes, do not run it; validate from source and existing evidence. For pr-remote or branch-remote scope, use the provided diff and reviewed head ref, never the unrelated workspace copy.
+For local-aligned scope, inspect the cited files, callers, guards, project contracts, and targeted history. For pr-remote or branch-remote scope, use the provided diff and reviewed head ref, never the unrelated workspace copy.
+
+Controlled-verification boundary: Targeted tests, builds, and other verification may create controlled temporary output or caches while preserving the reviewed state. Run source-changing experiments only in an independent writable directory that accurately copies the reviewed state, including relevant staged and unstaged input, with no writable aliases into original files or shared Git state. Preserve all pre-existing tracked, staged, untracked, and ignored user content, the index, branch identity, and HEAD; other review readers must not see experimental source changes. Stop experiment processes before cleanup. Cleanup may restore or remove only experiment-owned changes; uncertain ownership or concurrent changes forbids destructive cleanup. Never reset user files. Do not apply fixes to the reviewed tree, change branches, commit, push, or create PRs. Distinguish unmodified-code evidence from experimental-code evidence and report actual outcomes. Complete verification with no unintended repository changes; do not claim restoration until owned state is reconciled. Host permissions, external-effect authority, and remote-ref scope remain unchanged; never run an unrelated checkout as remote-review evidence. If execution or cleanup is unsafe or unavailable, continue with source-based evidence and an explicit verification limitation.
 
 Return exactly one JSON object:
 {
@@ -32,5 +34,5 @@ Return exactly one JSON object:
   ]
 }
 
-Return one verdict for every input # exactly once. No prose outside JSON. Do not edit, commit, push, or mutate files.
+Return one verdict for every input # exactly once. No prose outside JSON.
 ```
