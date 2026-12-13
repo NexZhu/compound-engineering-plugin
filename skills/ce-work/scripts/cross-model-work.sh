@@ -314,11 +314,24 @@ acpx_agent_argv() {   # <route> [<agy-wrapper>]
 # The run's outcome is the result of its own session/prompt request, matched by
 # id because --model adds a session/set_model request before the prompt.
 acpx_outcome() {   # <stream-log> -> end_turn | <other stopReason> | error | incomplete | not-sent
-  local id outcome
-  id="$(jq -R 'fromjson? | select(.method == "session/prompt") | .id' "$1" 2>/dev/null | tail -1)"
-  [ -n "$id" ] || { printf 'not-sent'; return 0; }
-  outcome="$(jq -rR --argjson id "$id" 'fromjson? | select(.method == null and .id == $id) | if .error then "error" else (.result.stopReason // "error") end' "$1" 2>/dev/null | tail -1)"
-  printf '%s' "${outcome:-incomplete}"
+  [ -s "$1" ] || { printf 'not-sent'; return 0; }
+  jq -nrR '
+    reduce (inputs | fromjson? | select(type == "object")) as $e (
+      {has_pid: false, pid: null, pending: 0, outcome: null};
+      if $e.method == "session/prompt" then
+        {has_pid: true, pid: $e.id, pending: 0, outcome: null}
+      elif .has_pid and $e.method != null and $e.id == .pid then
+        .pending += 1
+      elif .has_pid and $e.method == null and $e.id == .pid then
+        if (($e.result? | type) == "object" and ($e.result | has("stopReason"))) then
+          .outcome = ($e.result.stopReason // "error")
+        elif .pending > 0 then
+          .pending -= 1
+        else
+          .outcome = "error"
+        end
+      else . end
+    ) | if .has_pid | not then "not-sent" else (.outcome // "incomplete") end' "$1" 2>/dev/null || printf 'not-sent'
 }
 
 # Antigravity holds session/new open while it waits for a browser sign-in it
@@ -327,9 +340,9 @@ acpx_outcome() {   # <stream-log> -> end_turn | <other stopReason> | error | inc
 ACPX_SESSION_START_SECS="${CROSS_MODEL_SESSION_START_SECS:-60}"
 acpx_session_state() {   # <stream-log> -> starting | pending | open
   local id
-  jq -eR 'fromjson? | select(.result.protocolVersion? != null)' "$1" >/dev/null 2>&1 || { printf 'starting'; return 0; }
-  id="$(jq -R 'fromjson? | select(.method == "session/new") | .id' "$1" 2>/dev/null | tail -1)"
-  if [ -n "$id" ] && jq -eR --argjson id "$id" 'fromjson? | select(.method == null and .id == $id)' "$1" >/dev/null 2>&1; then
+  jq -eR 'fromjson? | select(type == "object" and .result.protocolVersion? != null)' "$1" >/dev/null 2>&1 || { printf 'starting'; return 0; }
+  id="$(jq -R 'fromjson? | select(type == "object" and .method == "session/new") | .id' "$1" 2>/dev/null | tail -1)"
+  if [ -n "$id" ] && jq -eR --argjson id "$id" 'fromjson? | select(type == "object" and .method == null and .id == $id)' "$1" >/dev/null 2>&1; then
     printf 'open'
   else
     printf 'pending'
@@ -337,7 +350,7 @@ acpx_session_state() {   # <stream-log> -> starting | pending | open
 }
 
 acpx_text() {   # <stream-log> <outfile>: the agent's reply text
-  jq -jR 'fromjson? | select(.method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty' "$1" > "$2" 2>/dev/null
+  jq -jR 'fromjson? | select(type == "object" and .method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty' "$1" > "$2" 2>/dev/null
 }
 
 # Model ids the adapter reports in the prompt result's _meta, or from
@@ -347,7 +360,7 @@ acpx_text() {   # <stream-log> <outfile>: the agent's reply text
 acpx_served_models() {   # <stream-log> [<route>] -> "<model> <tokens>" lines
   [ -s "$1" ] || return 0
   local meta
-  meta="$(jq -rR 'fromjson? | select(.result.stopReason?) | .result._meta // {} |
+  meta="$(jq -rR 'fromjson? | select(type == "object" and .result.stopReason?) | .result._meta // {} |
     ((.quota.model_usage // [])[] | "\(.model) \(.token_count.totalTokens // 0)"),
     (.modelId // empty | "\(.) 0")' "$1" 2>/dev/null)" || true
   if [ -n "$meta" ]; then
@@ -355,7 +368,7 @@ acpx_served_models() {   # <stream-log> [<route>] -> "<model> <tokens>" lines
     return 0
   fi
   jq -Rrn --arg route "${2:-}" '
-    [inputs | fromjson?] as $events |
+    [inputs | fromjson? | select(type == "object")] as $events |
     ($events | map(select(.result.stopReason?)) | last) as $end |
     if $end == null then empty
     elif ($route == "antigravity" or ($route == "" and ($events | any(.result.agentInfo.name? == "Antigravity ACP Server")))) then
@@ -384,7 +397,7 @@ acpx_antigravity_fallback_model() {   # <stream-log> <preferred-fallback>
   local preferred="$2" chosen=""
   if [ -s "$1" ]; then
     chosen="$(jq -Rrn --arg pref "$preferred" '
-      [inputs | fromjson?] as $events |
+      [inputs | fromjson? | select(type == "object")] as $events |
       ([
         ($events[] | ((.result.configOptions? // []), (.params.update.configOptions? // []))[] |
           select(.id? == "model") | (.options? // [])[] | .value? // empty),
@@ -407,7 +420,7 @@ acpx_antigravity_fallback_model() {   # <stream-log> <preferred-fallback>
 # prompt, so only error messages and the stop reason are read from it.
 acpx_failure_evidence() {   # <stream-log>
   local evidence
-  evidence="$(jq -rR 'fromjson? | (.error.message? // empty), (.result.stopReason? // empty | select(. != "end_turn") | "stopReason=" + .)' "$1" 2>/dev/null | tr '\n' ' ')"
+  evidence="$(jq -rR 'fromjson? | select(type == "object") | (.error.message? // empty), (.result.stopReason? // empty | select(. != "end_turn") | "stopReason=" + .)' "$1" 2>/dev/null | tr '\n' ' ')"
   evidence="${evidence% }"
   [ "${#evidence}" -gt 300 ] && evidence="${evidence:0:147} ... ${evidence: -147}"
   printf '%s' "$evidence"
@@ -417,23 +430,86 @@ acpx_failure_evidence() {   # <stream-log>
 # use) as reply text and still ends the turn with end_turn, so only the reply
 # carries it. Bounded inside jq so a long reply never enters a bash string.
 acpx_reply_evidence() {   # <stream-log>
-  jq -nrR '[inputs | fromjson? | select(.method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty]
+  jq -nrR '[inputs | fromjson? | select(type == "object" and .method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty]
     | join("") | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")
     | if length > 300 then .[0:147] + " ... " + .[-147:] else . end' "$1" 2>/dev/null
 }
 
 acpx_advertised_models() {   # <stream-log>
-  jq -nrR '[inputs | fromjson? | .result.models.availableModels[]?.modelId | sub("\\[.*$"; "")]
+  jq -nrR '[inputs | fromjson? | select(type == "object") | .result.models.availableModels[]?.modelId | sub("\\[.*$"; "")]
     | reduce .[] as $m ([]; if any(.[]; . == $m) then . else . + [$m] end)
     | join(", ") | if length > 300 then .[0:296] + " ..." else . end' "$1" 2>/dev/null
 }
 
-# Exit 5 is acpx's permission refusal. Paired with stopReason cancelled, the
-# refusal ended the turn. Exit 5 with end_turn means the turn finished. A
-# cancelled turn with any other exit is an interrupt.
+acpx_normalize_outcome() {   # <raw-outcome> -> fixed enum
+  case "$1" in
+    end_turn|error|incomplete|not-sent|cancelled|max_tokens|refusal|max_turn_requests) printf '%s' "$1" ;;
+    *) printf 'other' ;;
+  esac
+}
+
+acpx_message_chunks() {   # <stream-log> -> count of agent_message_chunk frames
+  [ -s "$1" ] || { printf '0'; return 0; }
+  jq -Rn 'reduce (inputs | fromjson? | select(type == "object" and .method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk")) as $_ (0; . + 1)' "$1" 2>/dev/null || printf '0'
+}
+
+# Extract only static ACP tool-call kind enum values from denied permission
+# requests; never echo tool titles, paths, commands, or reply text, and never guess.
+acpx_permission_category() {   # <stream-log> -> allowlisted kind(s) | unknown
+  [ -s "$1" ] || { printf 'unknown'; return 0; }
+  local kinds
+  kinds="$(jq -nrR '
+    [inputs | fromjson? | select(type == "object")] | to_entries as $events |
+    [
+      $events[] | select(.value.method == "session/request_permission") as $req |
+      (first($events[] | select(
+        .key > $req.key and
+        .value.method == null and
+        .value.id == $req.value.id and
+        (.value.error != null or ((.value.result? | type) == "object" and (.value.result | has("outcome"))))
+      )) // null) as $resp |
+      ($resp.value.result.outcome.optionId? // "") as $opt_id |
+      (if ($req.value.params.options? | type) == "array" then $req.value.params.options else [] end) as $opts |
+      ([ $opts[] | select(type == "object" and .optionId == $opt_id) | .kind? ] | first) as $opt_kind |
+      select(
+        $resp == null or
+        $resp.value.error != null or
+        ($resp.value.result.outcome.outcome? // "") == "cancelled" or
+        $opt_kind == "reject_once" or
+        $opt_kind == "reject_always" or
+        (
+          $opt_kind == null and
+          ($opt_id | type) == "string" and ($opt_id | length) > 0 and
+          ($opt_id | ascii_downcase | test("reject|deny|cancel"))
+        )
+      ) |
+      ($req.value.params.toolCall.kind? // empty) |
+      select(type == "string") | ascii_downcase |
+      select(. == "read" or . == "edit" or . == "write" or . == "delete" or . == "move" or . == "search" or . == "execute" or . == "think" or . == "fetch" or . == "other")
+    ] | unique | join(",")' "$1" 2>/dev/null)" || kinds=""
+  printf '%s' "${kinds:-unknown}"
+}
+
+# Exit 5 is acpx's permission refusal (PERMISSION_DENIED). Paired with
+# stopReason cancelled, the refusal cancelled the turn. Paired with end_turn
+# when no usable receipt was produced, the run still failed due to permission
+# denial — end_turn alone never proves review completion. Other terminal
+# outcomes (error, max_turn_requests, incomplete) stay on the non-completion
+# branch so their own failure evidence is never masked. A cancelled turn with
+# any other exit is an interrupt.
 acpx_permission_cancel_reason() {   # <stream-log> <exit-code>
-  [ "$(acpx_outcome "$1")" = cancelled ] && [ "$2" = 5 ] || return 0
+  [ "${2:-}" = 5 ] && [ "$(acpx_outcome "$1")" = cancelled ] || return 0
   printf '%s' "permission request cancelled the turn"
+}
+
+acpx_permission_denied_reason() {   # <stream-log> <exit-code>
+  [ "${2:-}" = 5 ] || return 0
+  local outcome
+  outcome="$(acpx_outcome "$1")"
+  case "$outcome" in
+    cancelled) printf '%s' "permission request cancelled the turn" ;;
+    end_turn) printf '%s' "permission denied without usable receipt" ;;
+  esac
 }
 
 acpx_node_startup_line() {   # <stderr-log>
