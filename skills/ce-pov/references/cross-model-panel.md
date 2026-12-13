@@ -458,10 +458,16 @@ from `peer skip evidence (advertised models):` when that line is present. The
 note says which model was rejected. A model the user named is never swapped.
 
 If a job yields no usable artifact, use bounded `peer skip evidence`
-from its log to state an observed quota, authentication, or route failure; never
-invent a cause. Attribute an account authentication failure only after
-provider-capable dispatch is positively established by the launch context or
-provider response; then report the observed failure and login or
+from its log to state an observed permission denial,
+quota, authentication, or route failure; never invent a cause. When the log reports permission denial
+(`acpx exit 5` without a usable receipt on `end_turn` or `cancelled`), never
+report it as a JSON-parsing failure or a completed voice, never guess an
+unrecorded category (`permission_category=unknown`), never loosen read-only
+permissions to retry, and preserve the structured diagnostic fields
+(`acp_outcome`, `acpx_exit`, `message_chunks`, `usable_receipt`,
+`permission_category`) in the note. Attribute an account authentication failure
+only after provider-capable dispatch is positively established by the launch
+context or provider response; then report the observed failure and login or
 credential-refresh remediation. Without that proof, authentication-shaped peer
 text describes only the peer's execution context: a sandboxed host can produce
 the same signal as a genuine logout, so never report it as the user's account

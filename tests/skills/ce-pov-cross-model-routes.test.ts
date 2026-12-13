@@ -1248,4 +1248,64 @@ describe("ce-pov fixed route and egress allowlist", () => {
     expect(persona).toContain("public subject-level terms")
     expect(persona).toContain("Never place repository-derived")
   })
+
+  test.each([
+    ["diagnostics off", "0"],
+    ["diagnostics on", "1"],
+  ])("end_turn + acpx exit 5 + zero message chunks reports structured permission denial (%s)", (_label, diag) => {
+    const base = path.join(temp("xmodel-pov-perm-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-pov-perm-1"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "POV_PROMPT_SECRET" }] } }),
+      rpc({ id: 10, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-edit", title: "POV_EDIT_SECRET", kind: "edit" } } }),
+      rpc({ id: 10, result: { outcome: { outcome: "cancelled" } } }),
+      rpc({ id: 2, result: { stopReason: "end_turn" } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "POV_STDERR_SECRET=tok_777\n")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const dir = runDir()
+    const result = run(["claude", "antigravity", payload(), dir], dir, {
+      ...sb.env,
+      CROSS_MODEL_ACP_DIAGNOSTICS: diag,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(result.code).toBe(0)
+    expect(result.files).not.toContain("pov-antigravity.json")
+    expect(result.stderr).toContain("provider antigravity failed with permission denial")
+    expect(result.stderr).toContain("acp_outcome=end_turn acpx_exit=5 message_chunks=0 usable_receipt=false permission_category=edit")
+    expect(result.stderr).toContain("peer skip evidence: permission denied without usable receipt")
+    expect(result.stderr).not.toContain("no usable schema-shaped output")
+    for (const secret of ["POV_PROMPT_SECRET", "POV_EDIT_SECRET", "POV_STDERR_SECRET", "tok_777"]) {
+      expect(result.stderr).not.toContain(secret)
+    }
+  })
+
+  test("non-final retry pre-egress failure logs retry abort and cleans private scratch", () => {
+    const scratchParent = temp("pov-nonfinal-abort-scratch-")
+    const base = streamSequence({ text: pov({ position: "pending: gathering evidence", final: false }) })
+    writeFileSync(`${base}.2.stdout`, "")
+    writeFileSync(`${base}.2.stderr`, "adapter died before retry prompt\n")
+    writeFileSync(`${base}.2.exit`, "1\n")
+    const sb = sandbox(["claude"], base)
+    const dir = runDir()
+    const result = run(["codex", "claude", payload(), dir], dir, {
+      ...sb.env,
+      CROSS_MODEL_SCRATCH_PARENT: scratchParent,
+    })
+    expect(result.code).toBe(0)
+    expect(calls(sb)).toBe(2)
+    expect(result.files).not.toContain("pov-claude.json")
+    expect(result.stderr).toContain("non-final retry aborted: acpx exited 1 before sending the prompt")
+    expect(result.stderr).not.toContain("transport unavailable (pre-egress")
+    expect(result.stderr).not.toContain("failed with permission denial")
+    expect(readdirSync(scratchParent)).toEqual([])
+  })
 })

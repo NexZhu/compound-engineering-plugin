@@ -1388,4 +1388,74 @@ describe("cross-model-doc-review fixed-recipient dispatch (R15, R16)", () => {
     expect(r.stderr).toContain("requires Cursor intermediary sanction")
     expect(calls(sb)).toBe(0)
   })
+
+  test.each([
+    ["diagnostics off", "0"],
+    ["diagnostics on", "1"],
+  ])("end_turn + acpx exit 5 + zero message chunks reports structured permission denial (%s)", (_label, diag) => {
+    const base = path.join(temp("xmodel-doc-perm-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-doc-perm-1"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "DOC_PROMPT_SECRET" }] } }),
+      rpc({ id: 10, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-exec", title: "EXEC_SECRET", kind: "execute" } } }),
+      rpc({ id: 10, result: { outcome: { outcome: "cancelled" } } }),
+      rpc({ id: 2, result: { stopReason: "end_turn" } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "DOC_STDERR_SECRET=tok_999\n")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir()
+    const r = run(["claude", "antigravity", "adversarial", makeDoc("# Doc\nDOC_BODY_SECRET\n"), "plan", "none", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_ACP_DIAGNOSTICS: diag,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).toEqual([])
+    expect(r.stderr).toContain("provider antigravity failed with permission denial")
+    expect(r.stderr).toContain("acp_outcome=end_turn acpx_exit=5 message_chunks=0 usable_receipt=false permission_category=execute")
+    expect(r.stderr).toContain("peer skip evidence: permission denied without usable receipt")
+    expect(r.stderr).not.toContain("no usable schema-shaped output")
+    for (const secret of ["DOC_PROMPT_SECRET", "EXEC_SECRET", "DOC_STDERR_SECRET", "tok_999", "DOC_BODY_SECRET"]) {
+      expect(r.stderr).not.toContain(secret)
+    }
+  })
+
+  test("acpx exit 5 with max_turn_requests preserves stopReason evidence", () => {
+    const sb = sandbox(["claude"], acpStream({ text: "partial", stopReason: "max_turn_requests", exit: 5 }))
+    const runDir = makeRunDir()
+    const r = run(["codex", "claude", "adversarial", makeDoc(), "plan", "none", runDir], runDir, sb.env)
+    expect(r.code).toBe(0)
+    expect(r.files).toEqual([])
+    expect(r.stderr).toContain("provider claude did not complete review")
+    expect(r.stderr).toContain("acpx_exit=5")
+    expect(r.stderr).toContain("peer skip evidence: stopReason=max_turn_requests")
+    expect(r.stderr).not.toContain("failed with permission denial")
+  })
+
+  test("overload retry pre-egress failure logs retry abort without claiming pre-egress", () => {
+    const base = streamSequence(OVERLOADED)
+    writeFileSync(`${base}.2.stdout`, "")
+    writeFileSync(`${base}.2.stderr`, "adapter died before retry prompt\n")
+    writeFileSync(`${base}.2.exit`, "1\n")
+    const sb = sandbox(["claude"], base)
+    const runDir = makeRunDir()
+    const r = run(["codex", "claude", "adversarial", makeDoc(), "plan", "none", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_TRANSIENT_RETRY_DELAY_SECS: "0",
+    })
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(2)
+    expect(r.files).toEqual([])
+    expect(r.stderr).toContain("overload retry aborted: acpx exited 1 before sending the prompt")
+    expect(r.stderr).not.toContain("transport unavailable (pre-egress")
+    expect(r.stderr).not.toContain("failed with permission denial")
+  })
 })

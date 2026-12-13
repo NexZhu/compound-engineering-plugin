@@ -412,11 +412,24 @@ acpx_agent_argv() {   # <route> [<agy-wrapper>]
 # The run's outcome is the result of its own session/prompt request, matched by
 # id because --model adds a session/set_model request before the prompt.
 acpx_outcome() {   # <stream-log> -> end_turn | <other stopReason> | error | incomplete | not-sent
-  local id outcome
-  id="$(jq -R 'fromjson? | select(.method == "session/prompt") | .id' "$1" 2>/dev/null | tail -1)"
-  [ -n "$id" ] || { printf 'not-sent'; return 0; }
-  outcome="$(jq -rR --argjson id "$id" 'fromjson? | select(.method == null and .id == $id) | if .error then "error" else (.result.stopReason // "error") end' "$1" 2>/dev/null | tail -1)"
-  printf '%s' "${outcome:-incomplete}"
+  [ -s "$1" ] || { printf 'not-sent'; return 0; }
+  jq -nrR '
+    reduce (inputs | fromjson? | select(type == "object")) as $e (
+      {has_pid: false, pid: null, pending: 0, outcome: null};
+      if $e.method == "session/prompt" then
+        {has_pid: true, pid: $e.id, pending: 0, outcome: null}
+      elif .has_pid and $e.method != null and $e.id == .pid then
+        .pending += 1
+      elif .has_pid and $e.method == null and $e.id == .pid then
+        if (($e.result? | type) == "object" and ($e.result | has("stopReason"))) then
+          .outcome = ($e.result.stopReason // "error")
+        elif .pending > 0 then
+          .pending -= 1
+        else
+          .outcome = "error"
+        end
+      else . end
+    ) | if .has_pid | not then "not-sent" else (.outcome // "incomplete") end' "$1" 2>/dev/null || printf 'not-sent'
 }
 
 # Antigravity holds session/new open while it waits for a browser sign-in it
@@ -425,9 +438,9 @@ acpx_outcome() {   # <stream-log> -> end_turn | <other stopReason> | error | inc
 ACPX_SESSION_START_SECS="${CROSS_MODEL_SESSION_START_SECS:-60}"
 acpx_session_state() {   # <stream-log> -> starting | pending | open
   local id
-  jq -eR 'fromjson? | select(.result.protocolVersion? != null)' "$1" >/dev/null 2>&1 || { printf 'starting'; return 0; }
-  id="$(jq -R 'fromjson? | select(.method == "session/new") | .id' "$1" 2>/dev/null | tail -1)"
-  if [ -n "$id" ] && jq -eR --argjson id "$id" 'fromjson? | select(.method == null and .id == $id)' "$1" >/dev/null 2>&1; then
+  jq -eR 'fromjson? | select(type == "object" and .result.protocolVersion? != null)' "$1" >/dev/null 2>&1 || { printf 'starting'; return 0; }
+  id="$(jq -R 'fromjson? | select(type == "object" and .method == "session/new") | .id' "$1" 2>/dev/null | tail -1)"
+  if [ -n "$id" ] && jq -eR --argjson id "$id" 'fromjson? | select(type == "object" and .method == null and .id == $id)' "$1" >/dev/null 2>&1; then
     printf 'open'
   else
     printf 'pending'
@@ -435,7 +448,7 @@ acpx_session_state() {   # <stream-log> -> starting | pending | open
 }
 
 acpx_text() {   # <stream-log> <outfile>: the agent's reply text
-  jq -jR 'fromjson? | select(.method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty' "$1" > "$2" 2>/dev/null
+  jq -jR 'fromjson? | select(type == "object" and .method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty' "$1" > "$2" 2>/dev/null
 }
 
 # Model ids the adapter reports in the prompt result's _meta, or from
@@ -445,7 +458,7 @@ acpx_text() {   # <stream-log> <outfile>: the agent's reply text
 acpx_served_models() {   # <stream-log> [<route>] -> "<model> <tokens>" lines
   [ -s "$1" ] || return 0
   local meta
-  meta="$(jq -rR 'fromjson? | select(.result.stopReason?) | .result._meta // {} |
+  meta="$(jq -rR 'fromjson? | select(type == "object" and .result.stopReason?) | .result._meta // {} |
     ((.quota.model_usage // [])[] | "\(.model) \(.token_count.totalTokens // 0)"),
     (.modelId // empty | "\(.) 0")' "$1" 2>/dev/null)" || true
   if [ -n "$meta" ]; then
@@ -453,7 +466,7 @@ acpx_served_models() {   # <stream-log> [<route>] -> "<model> <tokens>" lines
     return 0
   fi
   jq -Rrn --arg route "${2:-}" '
-    [inputs | fromjson?] as $events |
+    [inputs | fromjson? | select(type == "object")] as $events |
     ($events | map(select(.result.stopReason?)) | last) as $end |
     if $end == null then empty
     elif ($route == "antigravity" or ($route == "" and ($events | any(.result.agentInfo.name? == "Antigravity ACP Server")))) then
@@ -482,7 +495,7 @@ acpx_antigravity_fallback_model() {   # <stream-log> <preferred-fallback>
   local preferred="$2" chosen=""
   if [ -s "$1" ]; then
     chosen="$(jq -Rrn --arg pref "$preferred" '
-      [inputs | fromjson?] as $events |
+      [inputs | fromjson? | select(type == "object")] as $events |
       ([
         ($events[] | ((.result.configOptions? // []), (.params.update.configOptions? // []))[] |
           select(.id? == "model") | (.options? // [])[] | .value? // empty),
@@ -505,7 +518,7 @@ acpx_antigravity_fallback_model() {   # <stream-log> <preferred-fallback>
 # prompt, so only error messages and the stop reason are read from it.
 acpx_failure_evidence() {   # <stream-log>
   local evidence
-  evidence="$(jq -rR 'fromjson? | (.error.message? // empty), (.result.stopReason? // empty | select(. != "end_turn") | "stopReason=" + .)' "$1" 2>/dev/null | tr '\n' ' ')"
+  evidence="$(jq -rR 'fromjson? | select(type == "object") | (.error.message? // empty), (.result.stopReason? // empty | select(. != "end_turn") | "stopReason=" + .)' "$1" 2>/dev/null | tr '\n' ' ')"
   evidence="${evidence% }"
   [ "${#evidence}" -gt 300 ] && evidence="${evidence:0:147} ... ${evidence: -147}"
   printf '%s' "$evidence"
@@ -515,23 +528,86 @@ acpx_failure_evidence() {   # <stream-log>
 # use) as reply text and still ends the turn with end_turn, so only the reply
 # carries it. Bounded inside jq so a long reply never enters a bash string.
 acpx_reply_evidence() {   # <stream-log>
-  jq -nrR '[inputs | fromjson? | select(.method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty]
+  jq -nrR '[inputs | fromjson? | select(type == "object" and .method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk") | .params.update.content.text // empty]
     | join("") | gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ")
     | if length > 300 then .[0:147] + " ... " + .[-147:] else . end' "$1" 2>/dev/null
 }
 
 acpx_advertised_models() {   # <stream-log>
-  jq -nrR '[inputs | fromjson? | .result.models.availableModels[]?.modelId | sub("\\[.*$"; "")]
+  jq -nrR '[inputs | fromjson? | select(type == "object") | .result.models.availableModels[]?.modelId | sub("\\[.*$"; "")]
     | reduce .[] as $m ([]; if any(.[]; . == $m) then . else . + [$m] end)
     | join(", ") | if length > 300 then .[0:296] + " ..." else . end' "$1" 2>/dev/null
 }
 
-# Exit 5 is acpx's permission refusal. Paired with stopReason cancelled, the
-# refusal ended the turn. Exit 5 with end_turn means the turn finished. A
-# cancelled turn with any other exit is an interrupt.
+acpx_normalize_outcome() {   # <raw-outcome> -> fixed enum
+  case "$1" in
+    end_turn|error|incomplete|not-sent|cancelled|max_tokens|refusal|max_turn_requests) printf '%s' "$1" ;;
+    *) printf 'other' ;;
+  esac
+}
+
+acpx_message_chunks() {   # <stream-log> -> count of agent_message_chunk frames
+  [ -s "$1" ] || { printf '0'; return 0; }
+  jq -Rn 'reduce (inputs | fromjson? | select(type == "object" and .method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk")) as $_ (0; . + 1)' "$1" 2>/dev/null || printf '0'
+}
+
+# Extract only static ACP tool-call kind enum values from denied permission
+# requests; never echo tool titles, paths, commands, or reply text, and never guess.
+acpx_permission_category() {   # <stream-log> -> allowlisted kind(s) | unknown
+  [ -s "$1" ] || { printf 'unknown'; return 0; }
+  local kinds
+  kinds="$(jq -nrR '
+    [inputs | fromjson? | select(type == "object")] | to_entries as $events |
+    [
+      $events[] | select(.value.method == "session/request_permission") as $req |
+      (first($events[] | select(
+        .key > $req.key and
+        .value.method == null and
+        .value.id == $req.value.id and
+        (.value.error != null or ((.value.result? | type) == "object" and (.value.result | has("outcome"))))
+      )) // null) as $resp |
+      ($resp.value.result.outcome.optionId? // "") as $opt_id |
+      (if ($req.value.params.options? | type) == "array" then $req.value.params.options else [] end) as $opts |
+      ([ $opts[] | select(type == "object" and .optionId == $opt_id) | .kind? ] | first) as $opt_kind |
+      select(
+        $resp == null or
+        $resp.value.error != null or
+        ($resp.value.result.outcome.outcome? // "") == "cancelled" or
+        $opt_kind == "reject_once" or
+        $opt_kind == "reject_always" or
+        (
+          $opt_kind == null and
+          ($opt_id | type) == "string" and ($opt_id | length) > 0 and
+          ($opt_id | ascii_downcase | test("reject|deny|cancel"))
+        )
+      ) |
+      ($req.value.params.toolCall.kind? // empty) |
+      select(type == "string") | ascii_downcase |
+      select(. == "read" or . == "edit" or . == "write" or . == "delete" or . == "move" or . == "search" or . == "execute" or . == "think" or . == "fetch" or . == "other")
+    ] | unique | join(",")' "$1" 2>/dev/null)" || kinds=""
+  printf '%s' "${kinds:-unknown}"
+}
+
+# Exit 5 is acpx's permission refusal (PERMISSION_DENIED). Paired with
+# stopReason cancelled, the refusal cancelled the turn. Paired with end_turn
+# when no usable receipt was produced, the run still failed due to permission
+# denial — end_turn alone never proves review completion. Other terminal
+# outcomes (error, max_turn_requests, incomplete) stay on the non-completion
+# branch so their own failure evidence is never masked. A cancelled turn with
+# any other exit is an interrupt.
 acpx_permission_cancel_reason() {   # <stream-log> <exit-code>
-  [ "$(acpx_outcome "$1")" = cancelled ] && [ "$2" = 5 ] || return 0
+  [ "${2:-}" = 5 ] && [ "$(acpx_outcome "$1")" = cancelled ] || return 0
   printf '%s' "permission request cancelled the turn"
+}
+
+acpx_permission_denied_reason() {   # <stream-log> <exit-code>
+  [ "${2:-}" = 5 ] || return 0
+  local outcome
+  outcome="$(acpx_outcome "$1")"
+  case "$outcome" in
+    cancelled) printf '%s' "permission request cancelled the turn" ;;
+    end_turn) printf '%s' "permission denied without usable receipt" ;;
+  esac
 }
 
 acpx_node_startup_line() {   # <stderr-log>
@@ -909,6 +985,9 @@ AGY_WRAPPER=""
 PI_WRAPPER=""
 RUN_SUCCEEDED=false
 PROVIDER_OUTCOME="failed"
+PEER_OUTCOME="not-sent"
+PEER_EXIT=""
+PEER_MESSAGE_CHUNKS="0"
 # Basename only in the peer prompt: content is already embedded. An absolute
 # path would give a read-capable route a repo coordinate to walk from.
 DOC_BASENAME="$(basename "$DOC_PATH")"
@@ -1216,19 +1295,22 @@ provider_overloaded() {
 }
 
 acpx_refused_config_option() {   # <stream-log>
-  jq -nrR '[inputs | fromjson?] as $m
+  jq -nrR '[inputs | fromjson? | select(type == "object")] as $m
     | first($m[] | select(.method == "session/set_config_option") as $req
         | select(any($m[]; .method == null and .id == $req.id and .error != null))
         | "\($req.params.configId)=\($req.params.value)") // empty' "$1" 2>/dev/null
 }
 
 # Run one route for a provider; leaves a schema-shaped (pre-normalization) $RAW_OUT on success.
-# Success is the prompt's own end_turn result, not acpx's exit status.
+# Success requires BOTH end_turn AND a usable schema-shaped receipt, never end_turn alone.
 attempt_route() {   # <provider> <route>
   local provider="$1" route="$2" outcome reason started remaining node_line cancel_reason refused
   : > "$PEERLOG"; : > "$PEERERR"; rm -f "$RAW_OUT" "$OUT" "$TEXT_OUT"
   RUN_SUCCEEDED=false
   PROVIDER_OUTCOME="failed"
+  PEER_OUTCOME="not-sent"
+  PEER_EXIT=""
+  PEER_MESSAGE_CHUNKS="0"
   build_cmd "$route"
   PEER_ROUTE="$route"
   log "peer run: provider=$provider route=$route model=$(route_model "$route") (effort $(route_effort "$route")) transport=$(acpx_package_spec) lens=$REVIEWER_NAME read-only least-privilege (idle ${IDLE_SECS}s / hard ${HARD_SECS}s); full document content egresses to this provider via this route"
@@ -1245,25 +1327,31 @@ attempt_route() {   # <provider> <route>
     fi
   fi
   outcome="$(acpx_outcome "$PEERLOG")"
+  PEER_OUTCOME="$(acpx_normalize_outcome "$outcome")"
+  PEER_MESSAGE_CHUNKS="$(acpx_message_chunks "$PEERLOG")"
   if agy_diagnostics; then
-    local backend=agy stats
+    local backend=agy backend_502=false
     acpx_antigravity_legacy && backend=standalone
     # Count only message frames. A model reply is not a trusted log message.
-    stats="$(jq -Rn -r '
-      reduce (inputs | fromjson? | select(.method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk")) as $frame
-        ({chunks:0, backend_502:false}; .chunks += 1 |
-          .backend_502 = (.backend_502 or (($frame.params.update.content.text // "") | contains("Bad Gateway: Failed to connect to backend API")))) |
-      "chunks=\(.chunks) backend_502=\(.backend_502)"' < "$PEERLOG" 2>/dev/null)" || stats="counts=unavailable"
-    local stop="$outcome"
-    case "$stop" in end_turn|error|incomplete|not-sent|cancelled|max_tokens|refusal|max_turn_requests) ;; *) stop=other ;; esac
-    log "ACP backend=$backend outcome=$stop exit=$PEER_EXIT $stats"
+    if [ -s "$PEERLOG" ]; then
+      backend_502="$(jq -Rn -r '
+        any(inputs | fromjson? | select(type == "object" and .method == "session/update" and .params.update.sessionUpdate == "agent_message_chunk");
+            (.params.update.content.text // "") | contains("Bad Gateway: Failed to connect to backend API"))' < "$PEERLOG" 2>/dev/null)" || backend_502="unavailable"
+    fi
+    log "ACP backend=$backend outcome=$PEER_OUTCOME exit=$PEER_EXIT chunks=$PEER_MESSAGE_CHUNKS backend_502=$backend_502"
   fi
   case "$outcome" in
     end_turn)
-      RUN_SUCCEEDED=true
-      PROVIDER_OUTCOME="ok"
       acpx_text "$PEERLOG" "$TEXT_OUT" && recover_findings_json "$TEXT_OUT" "$RAW_OUT"
-      extract_model_receipt "$route"
+      if [ ! -s "$RAW_OUT" ] && [ "$PEER_EXIT" = 5 ]; then
+        RUN_SUCCEEDED=false
+        PROVIDER_OUTCOME="permission_denied"
+        log "peer run ended: permission denied without usable receipt (acp_outcome=$PEER_OUTCOME acpx_exit=$PEER_EXIT message_chunks=$PEER_MESSAGE_CHUNKS)"
+      else
+        RUN_SUCCEEDED=true
+        PROVIDER_OUTCOME="ok"
+        extract_model_receipt "$route"
+      fi
       ;;
     not-sent)
       # Nothing reached the provider: npm could not fetch acpx (every route
@@ -1287,14 +1375,14 @@ attempt_route() {   # <provider> <route>
       fi
       ;;
     *)
-      if [ "$outcome" = error ] && jq -eR 'fromjson? | select(.error.data.errorKind? == "overloaded")' "$PEERLOG" >/dev/null 2>&1; then
+      if [ "$outcome" = error ] && jq -eR 'fromjson? | select(type == "object" and .error.data.errorKind? == "overloaded")' "$PEERLOG" >/dev/null 2>&1; then
         PROVIDER_OUTCOME="overloaded"
       fi
       cancel_reason="$(acpx_permission_cancel_reason "$PEERLOG" "$PEER_EXIT")"
       if [ -n "$cancel_reason" ]; then
         log "peer run ended: $cancel_reason (acpx exit $PEER_EXIT)"
       else
-        log "peer run ended with $outcome (acpx exit $PEER_EXIT)"
+        log "peer run ended with $PEER_OUTCOME (acpx exit $PEER_EXIT)"
       fi
       ;;
   esac
@@ -1395,9 +1483,16 @@ run_provider() {   # <provider>
       sleep "$TRANSIENT_RETRY_DELAY_SECS"
       remaining=$(( provider_deadline - $(date +%s) ))
       if [ "$remaining" -gt 0 ]; then
+        PRE_EGRESS=""
         HARD_SECS="$remaining"
         attempt_route "$provider" "$primary"
-        [ -z "$PRE_EGRESS" ] || log "$PRE_EGRESS"
+        if [ -n "$PRE_EGRESS" ]; then
+          log "overload retry aborted: ${PRE_EGRESS#transport unavailable (pre-egress, *): }"
+          rm -f "$OUT" "$RAW_OUT"
+          [ -n "$PEER_WORKDIR" ] && rm -rf "$PEER_WORKDIR"
+          PEER_WORKDIR=""
+          return 0
+        fi
       fi
     fi
   fi
@@ -1453,28 +1548,32 @@ run_provider() {   # <provider>
   fi
   if [ -s "$OUT" ] && jq -e '(.reviewer|type=="string") and (.findings|type=="array") and (.residual_risks|type=="array") and (.deferred_questions|type=="array")' "$OUT" >/dev/null 2>&1; then
     n="$(jq '.findings | length' "$OUT" 2>/dev/null || echo '?')"
-    log "wrote $n finding(s) to $OUT (reviewer $REVIEWER_NAME-$provider)"
+    log "wrote $n finding(s) to $OUT (reviewer $REVIEWER_NAME-$provider; acp_outcome=$PEER_OUTCOME acpx_exit=$PEER_EXIT message_chunks=$PEER_MESSAGE_CHUNKS usable_receipt=true)"
   else
-    log "provider $provider produced no usable schema-shaped output; skipping fold-in"
-    if agy_diagnostics; then
-      log "  peer skip evidence: see ACP summary; reply and stderr excerpts suppressed"
+    _perm_reason="$(acpx_permission_denied_reason "$PEERLOG" "$PEER_EXIT")"
+    if [ -n "$_perm_reason" ]; then
+      _perm_cat="$(acpx_permission_category "$PEERLOG")"
+      log "provider $provider failed with permission denial (acp_outcome=$PEER_OUTCOME acpx_exit=$PEER_EXIT message_chunks=$PEER_MESSAGE_CHUNKS usable_receipt=false permission_category=$_perm_cat); skipping fold-in"
+      log "  peer skip evidence: $_perm_reason (acp_outcome=$PEER_OUTCOME acpx_exit=$PEER_EXIT message_chunks=$PEER_MESSAGE_CHUNKS usable_receipt=false permission_category=$_perm_cat)"
     else
-      # Surface bounded peer output so the orchestrator can
-      # reason about WHY it was skipped (quota/usage-limit exhaustion vs an ordinary
-      # empty review) and, in a repeated-pass session, deprioritize an exhausted
-      # route. Harness-agnostic: the agent classifies from the text; this only makes
-      # the evidence visible in out.log. Provider errors arrive as ACP error
-      # messages or as reply text on stdout; npm and adapter diagnostics on stderr.
-      _pt="$(acpx_permission_cancel_reason "$PEERLOG" "$PEER_EXIT")"
-      [ -n "$_pt" ] || _pt="$(acpx_failure_evidence "$PEERLOG")"
-      [ -n "$_pt" ] && log "  peer skip evidence: $_pt"
-      _pr="$(acpx_reply_evidence "$PEERLOG")"
-      [ -n "$_pr" ] && log "  peer skip evidence (reply): $_pr"
-      _pm="$(acpx_advertised_models "$PEERLOG")"
-      [ -n "$_pm" ] && log "  peer skip evidence (advertised models): $_pm"
-      if [ -s "$PEERERR" ]; then
-        _pe="$(bounded_failure_evidence "$PEERERR")"
-        log "  peer skip evidence (stderr): $_pe"
+      if [ "$PEER_OUTCOME" = end_turn ]; then
+        log "provider $provider produced no usable schema-shaped output (acp_outcome=$PEER_OUTCOME acpx_exit=$PEER_EXIT message_chunks=$PEER_MESSAGE_CHUNKS usable_receipt=false); skipping fold-in"
+      else
+        log "provider $provider did not complete review (acp_outcome=$PEER_OUTCOME acpx_exit=$PEER_EXIT message_chunks=$PEER_MESSAGE_CHUNKS usable_receipt=false); skipping fold-in"
+      fi
+      if agy_diagnostics; then
+        log "  peer skip evidence: see ACP summary (acp_outcome=$PEER_OUTCOME acpx_exit=$PEER_EXIT message_chunks=$PEER_MESSAGE_CHUNKS usable_receipt=false); reply and stderr excerpts suppressed"
+      else
+        _pt="$(acpx_failure_evidence "$PEERLOG")"
+        [ -n "$_pt" ] && log "  peer skip evidence: $_pt"
+        _pr="$(acpx_reply_evidence "$PEERLOG")"
+        [ -n "$_pr" ] && log "  peer skip evidence (reply): $_pr"
+        _pm="$(acpx_advertised_models "$PEERLOG")"
+        [ -n "$_pm" ] && log "  peer skip evidence (advertised models): $_pm"
+        if [ -s "$PEERERR" ]; then
+          _pe="$(bounded_failure_evidence "$PEERERR")"
+          log "  peer skip evidence (stderr): $_pe"
+        fi
       fi
     fi
     rm -f "$OUT" "$RAW_OUT"

@@ -1007,7 +1007,11 @@ describe("cross-model-adversarial-review outcome classification", () => {
     const runDir = makeRunDir()
     const r = run(["claude", "codex", "HEAD", runDir], runDir, sb.env)
     expect(r.files).not.toContain("adversarial-codex.json")
+    expect(r.stderr).toContain("provider codex did not complete review")
+    expect(r.stderr).toContain("acp_outcome=cancelled acpx_exit=0 message_chunks=1 usable_receipt=false")
     expect(r.stderr).toContain("peer skip evidence: stopReason=cancelled")
+    expect(r.stderr).not.toContain("failed with permission denial")
+    expect(r.stderr).not.toContain("no usable schema-shaped output")
   })
 
   test("a cancelled turn after a refused permission names that refusal", () => {
@@ -1015,8 +1019,428 @@ describe("cross-model-adversarial-review outcome classification", () => {
     const runDir = makeRunDir()
     const r = run(["claude", "codex", "HEAD", runDir], runDir, sb.env)
     expect(r.files).not.toContain("adversarial-codex.json")
+    expect(r.stderr).toContain("provider codex failed with permission denial")
+    expect(r.stderr).toContain("acp_outcome=cancelled acpx_exit=5 message_chunks=1 usable_receipt=false permission_category=unknown")
     expect(r.stderr).toContain("peer skip evidence: permission request cancelled the turn")
     expect(r.stderr).not.toContain("peer skip evidence: stopReason=cancelled")
+    expect(r.stderr).not.toContain("no usable schema-shaped output")
+  })
+
+  test.each([
+    ["diagnostics off", "0"],
+    ["diagnostics on", "1"],
+  ])("end_turn + acpx exit 5 + zero message chunks reports structured permission denial (%s)", (_label, diag) => {
+    const base = path.join(temp("xmodel-cr-perm-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-agy-perm-1"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "PROMPT_SECRET_MARKER raw diff" }] } }),
+      rpc({ id: 2, result: { stopReason: "end_turn", usage: { inputTokens: 80, outputTokens: 0, totalTokens: 80 } } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "UNSANITIZED_STDERR_TOKEN=ghp_secret_123\n")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir("- Scope: verify permission denial classification.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_ACP_DIAGNOSTICS: diag,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain("provider antigravity failed with permission denial")
+    expect(r.stderr).toContain("acp_outcome=end_turn acpx_exit=5 message_chunks=0 usable_receipt=false permission_category=unknown")
+    expect(r.stderr).toContain("peer skip evidence: permission denied without usable receipt")
+    expect(r.stderr).not.toContain("no usable schema-shaped output")
+    expect(r.stderr).not.toContain("PROMPT_SECRET_MARKER")
+    expect(r.stderr).not.toContain("UNSANITIZED_STDERR_TOKEN")
+    expect(r.stderr).not.toContain("ghp_secret_123")
+    expect(r.stderr).not.toContain("export const reviewed")
+    if (diag === "1") {
+      expect(r.stderr).toContain("ACP backend=agy outcome=end_turn exit=5 chunks=0 backend_502=false")
+    }
+  })
+
+  test.each([
+    ["execute", "shell command"],
+    ["edit", "write file"],
+  ])("denied %s permission records known category without leaking raw prompt, reply, diff, or stderr", (kind) => {
+    const base = path.join(temp("xmodel-cr-perm-kind-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-agy-perm-kind-1"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "PROMPT_LEAK_GUARD" }] } }),
+      // An earlier approved read must not pollute the denied permission category.
+      rpc({ id: 10, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-read", title: "READ_TITLE_SECRET", kind: "read" } } }),
+      rpc({ id: 10, result: { outcome: { outcome: "selected", optionId: "allow_once" } } }),
+      // The denied write/shell request.
+      rpc({ id: 11, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-deny", title: "CMD_SECRET_TOKEN", kind } } }),
+      rpc({ id: 11, result: { outcome: { outcome: "cancelled" } } }),
+      rpc({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "REPLY_SECRET_BODY" } } } }),
+      rpc({ id: 2, result: { stopReason: "end_turn" } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "STDERR_CREDENTIAL_LEAK=Bearer_xyz\n")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir("- Scope: verify denied tool category.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain(`permission_category=${kind}`)
+    expect(r.stderr).not.toContain("permission_category=read")
+    expect(r.stderr).not.toContain("no usable schema-shaped output")
+    for (const secret of ["PROMPT_LEAK_GUARD", "READ_TITLE_SECRET", "CMD_SECRET_TOKEN", "REPLY_SECRET_BODY", "STDERR_CREDENTIAL_LEAK", "Bearer_xyz", "export const reviewed"]) {
+      expect(r.stderr).not.toContain(secret)
+    }
+    const args = argv(sb)
+    expect(args).toContain("--approve-reads")
+    expect(args).toContain("--non-interactive-permissions")
+    expect(args[args.indexOf("--non-interactive-permissions") + 1]).toBe("deny")
+  })
+
+  test("valid zero-finding receipt is accepted and distinct from zero message chunks", () => {
+    const emptyFindings = JSON.stringify({ reviewer: "adversarial", findings: [], residual_risks: [], testing_gaps: [] })
+    const sb = sandbox(["agy"], agyAcpStream(emptyFindings, "gemini-4-neon"))
+    const runDir = makeRunDir("- Scope: small inline diff with zero findings.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).toContain("adversarial-antigravity.json")
+    const out = published(runDir, "adversarial-antigravity.json")
+    expect(out.findings).toEqual([])
+    expect(out.model_actual).toBe("gemini-4-neon")
+    expect(r.stderr).toContain("wrote 0 finding(s)")
+    expect(r.stderr).toContain("acp_outcome=end_turn acpx_exit=0 message_chunks=1 usable_receipt=true")
+    expect(r.stderr).not.toContain("permission denial")
+    expect(r.stderr).not.toContain("no usable schema-shaped output")
+    // Small diff inlined with review scope so zero tool permissions are needed.
+    const text = prompt(sb)
+    expect(text).toContain("+export const reviewed = 3")
+    expect(text).toContain("Scope: small inline diff with zero findings.")
+    expect(text).toContain("without running shell commands, modifying files, or requesting tool permissions")
+  })
+
+  test("native agy large diff reads from an isolated readable snapshot under read-only permissions", () => {
+    const emptyFindings = JSON.stringify({ reviewer: "adversarial", findings: [], residual_risks: [], testing_gaps: [] })
+    const sb = sandbox(["agy"], agyAcpStream(emptyFindings, "gemini-4-neon"))
+    const runDir = makeRunDir("- Scope: large diff snapshot read.\n")
+    const r = run(["claude", "antigravity", "HEAD~1", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_INLINE_MAX_TOKENS: "1",
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).toContain("adversarial-antigravity.json")
+    const text = prompt(sb)
+    expect(text).toContain("too large to inline safely")
+    const diffPath = text.match(/The exact diff is readable at `([^`]+)`/)?.[1] ?? ""
+    expect(diffPath).toEndWith("/review.diff")
+    expect(diffPath.startsWith(dirtyFixtureRepo())).toBe(false)
+    expect(text).not.toContain("BEGIN DIFF")
+    const args = argv(sb)
+    expect(args).toContain("--approve-reads")
+    expect(args[args.indexOf("--non-interactive-permissions") + 1]).toBe("deny")
+    for (const bad of NEVER_FLAGS) expect(args).not.toContain(bad)
+  })
+
+  test("acpx_permission_category handles colliding JSON-RPC ids, opaque reject_once optionId, and non-object JSON lines", () => {
+    const base = path.join(temp("xmodel-cr-perm-id-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-agy-perm-id-1"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      // Prompt uses id: 2, colliding with the agent-to-client permission request id: 2 below.
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "PROMPT_SECRET_ID_COLLISION" }] } }),
+      // Approved read whose id collides with session/prompt id: 2.
+      rpc({
+        id: 2,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "tc-read", title: "READ_TITLE", kind: "read" },
+          options: [
+            { optionId: "opt-1", name: "Allow once", kind: "allow_once" },
+            { optionId: "opt-2", name: "Reject once", kind: "reject_once" },
+          ],
+        },
+      }),
+      rpc({ id: 2, result: { outcome: { outcome: "selected", optionId: "opt-1" } } }),
+      // Denied edit with opaque optionId whose rejection comes from options[].kind == "reject_once".
+      rpc({
+        id: 3,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "tc-edit", title: "EDIT_TITLE_SECRET", kind: "edit" },
+          options: [
+            { optionId: "opt-a", name: "Allow", kind: "allow_once" },
+            { optionId: "opt-b", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      }),
+      rpc({ id: 3, result: { outcome: { outcome: "selected", optionId: "opt-b" } } }),
+      // Stray non-object JSON line must not break acpx_message_chunks or acpx_permission_category.
+      "42",
+      "\"stray-json-string\"",
+      rpc({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "REPLY_SECRET_TEXT" } } } }),
+      rpc({ id: 2, result: { stopReason: "end_turn" } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "STDERR_SECRET_DIAG=token123\n")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir("- Scope: verify colliding ids and opaque reject_once.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_ACP_DIAGNOSTICS: "1",
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain("provider antigravity failed with permission denial")
+    expect(r.stderr).toContain("acp_outcome=end_turn acpx_exit=5 message_chunks=1 usable_receipt=false permission_category=edit")
+    expect(r.stderr).not.toContain("permission_category=read")
+    expect(r.stderr).toContain("ACP backend=agy outcome=end_turn exit=5 chunks=1 backend_502=false")
+    for (const secret of ["PROMPT_SECRET_ID_COLLISION", "EDIT_TITLE_SECRET", "REPLY_SECRET_TEXT", "STDERR_SECRET_DIAG", "token123"]) {
+      expect(r.stderr).not.toContain(secret)
+    }
+  })
+
+  test.each([
+    ["max_turn_requests", { text: "partial", stopReason: "max_turn_requests", exit: 5 }, "stopReason=max_turn_requests"],
+    ["error", { text: "partial", error: "provider capacity error 529", exit: 5 }, "provider capacity error 529"],
+  ])("acpx exit 5 with %s preserves non-completion failure evidence instead of masking as permission denial", (_label, streamOpts, expectedEvidence) => {
+    const sb = sandbox(["claude"], acpStream(streamOpts))
+    const runDir = makeRunDir()
+    const r = run(["codex", "claude", "HEAD", runDir], runDir, sb.env)
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-claude.json")
+    expect(r.stderr).toContain("provider claude did not complete review")
+    expect(r.stderr).toContain("acpx_exit=5")
+    expect(r.stderr).toContain(`peer skip evidence: ${expectedEvidence}`)
+    expect(r.stderr).not.toContain("failed with permission denial")
+  })
+
+  test("fails closed pre-egress when staged diff snapshot drifts from live git diff before dispatch", () => {
+    const sb = sandbox(["agy"], agyAcpStream(review(), "gemini-4-neon"))
+    const shimBin = temp("xmodel-cr-git-drift-")
+    const stateFile = path.join(shimBin, "diff-count")
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim()
+    const gitShim = path.join(shimBin, "git")
+    writeFileSync(
+      gitShim,
+      `#!/bin/sh
+case " $* " in
+  *" diff "*)
+    n=0
+    [ -f "${stateFile}" ] && n="$(cat "${stateFile}")"
+    n=$((n + 1))
+    printf '%s' "$n" > "${stateFile}"
+    "${realGit}" "$@"
+    if [ "$n" -ge 2 ]; then
+      printf '\\n+drifted line after staging\\n'
+    fi
+    exit 0
+    ;;
+esac
+exec "${realGit}" "$@"
+`,
+    )
+    chmodSync(gitShim, 0o755)
+    const runDir = makeRunDir("- Scope: verify diff snapshot drift check.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      PATH: `${shimBin}:${sb.env.PATH}`,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain("transport unavailable (pre-egress, shared): staged diff snapshot is unreadable or out of sync with git diff")
+  })
+
+  test("overload retry pre-egress failure logs retry abort without claiming pre-egress", () => {
+    const base = streamSequence(OVERLOADED)
+    writeFileSync(`${base}.2.stdout`, "")
+    writeFileSync(`${base}.2.stderr`, "Error: adapter died before retry prompt\n")
+    writeFileSync(`${base}.2.exit`, "1\n")
+    const sb = sandbox(["claude"], base)
+    const runDir = makeRunDir()
+    const r = run(["codex", "claude", "HEAD", runDir], runDir, { ...sb.env, CROSS_MODEL_TRANSIENT_RETRY_DELAY_SECS: "0" })
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(2)
+    expect(r.files).not.toContain("adversarial-claude.json")
+    expect(r.stderr).toContain("overload retry aborted: acpx exited 1 before sending the prompt")
+    expect(r.stderr).not.toContain("transport unavailable (pre-egress")
+    expect(r.stderr).not.toContain("failed with permission denial")
+  })
+
+  test("trailing non-object JSON line after valid review and exit 5 still publishes without false permission denial", () => {
+    const base = path.join(temp("xmodel-cr-trailing-nonobj-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-agy-trailing-1"
+    const emptyFindings = JSON.stringify({ reviewer: "adversarial", findings: [], residual_risks: [], testing_gaps: [] })
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "review" }] } }),
+      rpc({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: emptyFindings } } } }),
+      rpc({ id: 2, result: { stopReason: "end_turn", usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 } } }),
+      "42",
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir("- Scope: verify trailing non-object JSON line.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).toContain("adversarial-antigravity.json")
+    expect(published(runDir, "adversarial-antigravity.json").model_actual).toBe("gemini-4-neon")
+    expect(r.stderr).toContain("acp_outcome=end_turn acpx_exit=5 message_chunks=1 usable_receipt=true")
+    expect(r.stderr).not.toContain("failed with permission denial")
+  })
+
+  test("colliding permission response id does not misclassify an incomplete turn as error", () => {
+    const base = path.join(temp("xmodel-cr-perm-incomplete-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-agy-incomplete-1"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "review" }] } }),
+      rpc({ id: 2, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-read", kind: "read" } } }),
+      rpc({ id: 2, result: { outcome: { outcome: "selected", optionId: "allow_once" } } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "")
+    writeFileSync(`${base}.exit`, "1\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir("- Scope: verify colliding permission id on incomplete turn.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain("provider antigravity did not complete review (acp_outcome=incomplete acpx_exit=1 message_chunks=0 usable_receipt=false)")
+  })
+
+  test("colliding non-permission request and permission error response keep incomplete turn as incomplete", () => {
+    const base = path.join(temp("xmodel-cr-nonperm-collide-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-agy-collide-2"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "review" }] } }),
+      rpc({ id: 2, method: "fs/read_text_file", params: { sessionId, path: "README.md" } }),
+      rpc({ id: 2, result: { content: "ok" } }),
+      rpc({ id: 2, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-exec", kind: "execute" } } }),
+      rpc({ id: 2, error: { code: -32000, message: "denied" } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir("- Scope: verify colliding non-permission request.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain("provider antigravity did not complete review (acp_outcome=incomplete acpx_exit=5 message_chunks=0 usable_receipt=false)")
+  })
+
+  test("acpx_permission_category handles unanswered, error, reject_always, multiple kinds, and non-allowlisted kind safely", () => {
+    const base = path.join(temp("xmodel-cr-perm-fallbacks-"), "s")
+    const rpc = (body: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...body })
+    const sessionId = "stub-agy-perm-fb-1"
+    writeFileSync(`${base}.stdout`, [
+      rpc({ id: 0, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "acpx", version: ACPX_PIN } } }),
+      rpc({ id: 0, result: { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" }, authMethods: [{ id: "oauth-personal" }] } }),
+      rpc({ id: 1, method: "session/new", params: { cwd: "/tmp/cwd", mcpServers: [] } }),
+      rpc({ id: 1, result: { sessionId, configOptions: [{ id: "model", type: "select", currentValue: "gemini-4-neon" }] } }),
+      rpc({ id: 2, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "review" }] } }),
+      // Unanswered permission request ($resp == null) -> execute
+      rpc({ id: 10, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-1", kind: "execute" } } }),
+      // Error response -> delete
+      rpc({ id: 11, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-2", kind: "delete" } } }),
+      rpc({ id: 11, error: { code: -32001, message: "denied" } }),
+      // reject_always with opaque optionId -> write
+      rpc({ id: 12, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-3", kind: "write" }, options: [{ optionId: "op-z", kind: "reject_always" }] } }),
+      rpc({ id: 12, result: { outcome: { outcome: "selected", optionId: "op-z" } } }),
+      // Non-allowlisted toolCall.kind must be dropped without leaking
+      rpc({ id: 13, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "tc-4", kind: "SECRET_CUSTOM_KIND" } } }),
+      rpc({ id: 2, result: { stopReason: "end_turn" } }),
+    ].join("\n") + "\n")
+    writeFileSync(`${base}.stderr`, "")
+    writeFileSync(`${base}.exit`, "5\n")
+
+    const sb = sandbox(["agy"], base)
+    const runDir = makeRunDir("- Scope: verify permission category fallbacks.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain("permission_category=delete,execute,write")
+    expect(r.stderr).not.toContain("SECRET_CUSTOM_KIND")
+  })
+
+  test("unrecognized stopReason is sanitized to acp_outcome=other without echoing raw value", () => {
+    const sb = sandbox(["agy"], acpStream({ text: "partial", stopReason: "UNLISTED_STOP_REASON_SECRET", exit: 1 }))
+    const runDir = makeRunDir("- Scope: verify stopReason enum sanitization.\n")
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_ACP_DIAGNOSTICS: "1",
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(r.code).toBe(0)
+    expect(r.files).not.toContain("adversarial-antigravity.json")
+    expect(r.stderr).toContain("ACP backend=agy outcome=other exit=1 chunks=1 backend_502=false")
+    expect(r.stderr).toContain("acp_outcome=other acpx_exit=1 message_chunks=1 usable_receipt=false")
+    expect(r.stderr).not.toContain("UNLISTED_STOP_REASON_SECRET")
   })
 
   test("a turn that ran out of turns is not published", () => {
