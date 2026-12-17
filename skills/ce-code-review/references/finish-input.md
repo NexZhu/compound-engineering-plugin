@@ -31,6 +31,10 @@ The dispatch context writes this file after every local reviewer is collected, a
     "head_sha": "<git rev-parse HEAD at dispatch>",
     "files": "<run-dir>/files.txt",
     "diff": "<run-dir>/full.diff",
+    "patch_file": null,
+    "patch_sha256": null,
+    "reviewed_head": null,
+    "caller_scope": null,
     "tree_is_reviewed_head": true,
     "untracked_excluded": []
   },
@@ -53,7 +57,8 @@ The dispatch context writes this file after every local reviewer is collected, a
     "preference_source": "user | config | instructions | default | null",
     "outcome": "folded | in-process-fallback | not-run | no-usable-output | failed | null",
     "artifact": "<run-dir>/adversarial-<provider>.json or null",
-    "coverage": "<the Coverage sentence the fold-in rules require for this outcome, or null>"
+    "coverage": "<the Coverage sentence the fold-in rules require for this outcome, or null>",
+    "evidence": "<redacted object from <run-dir>/adversarial-peer-evidence.json (with status set to local_fallback when in-process fallback covered the lens), or null>"
   },
   "review_policy": { "path": "<run-dir>/review-policy.md or null", "sources": ["<each REVIEW.md path read from the base>"] },
   "coverage_notes": []
