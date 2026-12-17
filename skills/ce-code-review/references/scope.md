@@ -6,7 +6,16 @@ Read this at Stage 1. It defines how to resolve scope on every invocation path a
 
 Compute the diff range, file list, and diff. Minimize permission prompts by combining into as few commands as possible.
 
-**If `base:` argument is provided (fast path):**
+**If `reviewed_head:` is provided (any local scope):** verify `reviewed_head:` against `git rev-parse HEAD` before reviewing or dispatching any peer; stop with a failure result if it is empty or does not match `HEAD`.
+
+**If `patch_file:` or `patch_sha256:` is provided (caller-supplied exact patch — takes precedence over `git diff $BASE`):**
+
+When a caller supplies an exact patch (for example, excluding workflow journals or generated review logs), validate before reviewing or starting any peer:
+
+1. Require both `patch_file:` and `patch_sha256:` (with `base:`), confirm the file is a readable non-empty regular file whose SHA-256 matches `patch_sha256:` (case-insensitive 64-hex), and resolve `BASE` from `base:`. Stop with a failure result on any mismatch, missing pair, or invalid scope; never regenerate a wider `git diff $BASE`.
+2. Derive `DIFF:` directly from `patch_file:` and `FILES:` from the patch's diff headers. Pass `--patch-file` and `--patch-sha256` (plus `--reviewed-head` / `--scope` whenever supplied) to the cross-model peer worker so every local reviewer and external peer evaluates the exact same patch without exposing excluded files.
+
+**If `base:` argument is provided without `patch_file:` (fast path):**
 
 The caller already knows the diff base. Skip all base-branch detection, remote resolution, and merge-base computation. Use the provided value directly:
 
@@ -15,7 +24,7 @@ BASE_ARG="{base_arg}"
 BASE=$(git merge-base HEAD "$BASE_ARG" 2>/dev/null) || BASE="$BASE_ARG"
 ```
 
-Then produce the same output as the other paths:
+Then (only when `patch_file:` is not provided) produce the same output as the other paths:
 
 ```
 echo "BASE:$BASE" && echo "FILES:" && git diff --name-only $BASE && echo "DIFF:" && git diff -U10 --irreversible-delete $BASE && echo "UNTRACKED:" && git ls-files --others --exclude-standard
@@ -118,6 +127,7 @@ Derive deterministic facts once with `scripts/review-scope.py` from this skill's
 
 Set `SCOPE_MODE` to the Stage 1 scope mode and set `DIFF_A`/`DIFF_B` to its two endpoints:
 - **`local-aligned` / standalone / `base:`** — `DIFF_A="$BASE"` (a real SHA/ref), `DIFF_B` empty (diffs base vs working tree).
+- **`patch_file:` + `patch_sha256:` (caller-supplied exact patch)** — `DIFF_A="$BASE"`, `PATCH_FILE` and `PATCH_SHA256` set (computes scope facts directly from the verified patch without diffing the working tree).
 - **`pr-remote` / `branch-remote`** — `DIFF_A=<PR_BASE_REF>`, `DIFF_B=<PR_HEAD_REF>` (or `<branch-head-ref>`) — the fetched refs from Stage 1.
 
 ```bash
@@ -125,6 +135,8 @@ SKILL_DIR="<absolute path of the directory containing the SKILL.md you just read
 PY="$(for c in python3 python py; do command -v "$c" >/dev/null 2>&1 && "$c" -c '' >/dev/null 2>&1 && { echo "$c"; break; }; done)"; [ -n "$PY" ] || { echo "no working Python 3 interpreter on PATH" >&2; exit 1; };
 if [ "$SCOPE_MODE" = "pr-remote" ] || [ "$SCOPE_MODE" = "branch-remote" ]; then
   "$PY" "$SKILL_DIR/scripts/review-scope.py" --base "${DIFF_A:-}" --head "${DIFF_B:-}" --docs-root "<root>";
+elif [ -n "${PATCH_FILE:-}" ]; then
+  "$PY" "$SKILL_DIR/scripts/review-scope.py" --base "$DIFF_A" --patch-file "$PATCH_FILE" --patch-sha256 "${PATCH_SHA256:-}" --docs-root "<root>";
 else
   "$PY" "$SKILL_DIR/scripts/review-scope.py" --base "$DIFF_A" --docs-root "<root>";
 fi

@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   chmodSync,
@@ -117,6 +117,16 @@ function realTools(): Array<[string, string]> {
     if (probe && actual) {
       const standalone = spawnSync(actual, probe, { encoding: "utf8" }).stdout?.trim()
       if (standalone) actual = standalone
+    }
+    if (tool === "jq") {
+      const candidates = (spawnSync("type", ["-a", "-p", "jq"], { encoding: "utf8", shell: "/bin/bash" }).stdout ?? "")
+        .split("\n")
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const standaloneJq = candidates.find(
+        (cand) => spawnSync(cand, ["-n", "1"], { encoding: "utf8", env: { PATH: "" } }).status === 0,
+      )
+      if (standaloneJq) actual = standaloneJq
     }
     if (actual && existsSync(actual)) resolved.push([tool, actual])
   }
@@ -1297,6 +1307,12 @@ exec "${realGit}" "$@"
     expect(r.stderr).toContain("overload retry aborted: acpx exited 1 before sending the prompt")
     expect(r.stderr).not.toContain("transport unavailable (pre-egress")
     expect(r.stderr).not.toContain("failed with permission denial")
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("sent_no_usable_reply")
+    expect(ev.prompt_sent).toBe(true)
+    expect(ev.usable_receipt).toBe(false)
+    expect(ev.failure_class).toBe("transport_error")
+    expect(ev.failure_reason).toBe("overload retry aborted after prior prompt egress")
   })
 
   test("trailing non-object JSON line after valid review and exit 5 still publishes without false permission denial", () => {
@@ -2316,5 +2332,915 @@ describe("cross-model provider kernel parity (code-review vs doc-review)", () =>
     })
     expect(crossFamily.status).toBe(2)
     expect(crossFamily.stderr).toContain("not compatible with route")
+  })
+})
+
+describe("cross-model-adversarial-review caller-supplied patch, parser preflight, and structured evidence", () => {
+  const SENTINEL_JOURNAL = "docs/dev/plans/2026-12-10-1558-feat-account-virtual-keys-code-review.md"
+  const SENTINEL_TOKEN = "SENTINEL_JOURNAL_SECRET_SHOULD_NOT_EGRESS"
+
+  function makeRepoWithSentinelJournal() {
+    const repo = temp("xmodel-cr-patch-repo-")
+    fixtureGit(repo, "init", "-b", "main")
+    fixtureGit(repo, "config", "user.email", "test@test")
+    fixtureGit(repo, "config", "user.name", "test")
+    mkdirSync(path.join(repo, "src"), { recursive: true })
+    mkdirSync(path.join(repo, "docs/dev/plans"), { recursive: true })
+    writeFileSync(path.join(repo, "src/feature.ts"), "export const answer = 1\n")
+    fixtureGit(repo, "add", "src/feature.ts")
+    fixtureGit(repo, "commit", "-m", "base")
+    const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim()
+
+    // Modify both the reviewed source file and an excluded review journal in the same worktree.
+    writeFileSync(path.join(repo, "src/feature.ts"), "export const answer = 42\nexport const featureReady = true\n")
+    writeFileSync(path.join(repo, SENTINEL_JOURNAL), `# Review Log\n${SENTINEL_TOKEN}\n`)
+    fixtureGit(repo, "add", "src/feature.ts", SENTINEL_JOURNAL)
+    fixtureGit(repo, "commit", "-m", "u5-with-journal")
+    const headSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim()
+
+    // Caller-supplied exact patch excluding the workflow journal.
+    const patchBytes = spawnSync("git", ["diff", "--no-ext-diff", "--no-color", baseSha, headSha, "--", "src/feature.ts"], {
+      cwd: repo,
+    }).stdout
+    const patchDir = temp("xmodel-cr-patch-input-")
+    const patchFile = path.join(patchDir, "u5.patch")
+    writeFileSync(patchFile, patchBytes)
+    const patchSha = createHash("sha256").update(patchBytes).digest("hex")
+    return { repo, baseSha, headSha, patchFile, patchSha, patchBytes: patchBytes.toString("utf8") }
+  }
+
+  test("small caller-supplied patch delivers exact hash-verified diff, omits sentinel journal, and isolates peer snapshot", () => {
+    const { repo, baseSha, headSha, patchFile, patchSha, patchBytes } = makeRepoWithSentinelJournal()
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    // Wrap stub npx to record which files exist inside the peer's --cwd at launch time.
+    const cwdInventory = path.join(temp("xmodel-cr-cwd-inv-"), "files.txt")
+    const realStub = path.join(sb.bin, "npx-real")
+    rmSync(path.join(sb.bin, "npx"), { force: true })
+    symlinkSync(STUB_NPX, realStub)
+    writeFileSync(
+      path.join(sb.bin, "npx"),
+      [
+        "#!/bin/sh",
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--cwd" ]; then',
+        `    python3 -c 'import os, sys; root=sys.argv[1]; print("\\n".join(sorted("./" + os.path.relpath(os.path.join(dp, f), root) for dp, _, fs in os.walk(root) for f in fs)))' "$a" > '${cwdInventory}'`,
+        '    break',
+        '  fi',
+        '  prev="$a"',
+        'done',
+        `exec '${realStub}' "$@"`,
+      ].join("\n") + "\n",
+    )
+    chmodSync(path.join(sb.bin, "npx"), 0o755)
+
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", baseSha, runDir, "--patch-file", patchFile, "--patch-sha256", patchSha, "--reviewed-head", headSha, "--scope", "U5"],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    expect(r.files).toContain("adversarial-claude.json")
+    expect(r.files).toContain("adversarial-peer-evidence.json")
+
+    const sentPrompt = prompt(sb, 1)
+    expect(sentPrompt).toContain(patchBytes.trim())
+    expect(sentPrompt).not.toContain(SENTINEL_JOURNAL)
+    expect(sentPrompt).not.toContain(SENTINEL_TOKEN)
+
+    // Peer cwd must be an isolated snapshot containing only authorized patch files, never the journal.
+    const args = argv(sb)
+    const peerCwd = args[args.indexOf("--cwd") + 1]
+    expect(peerCwd).not.toBe(realpathSync(repo))
+    expect(peerCwd).toContain("snapshot")
+    const snapshotFiles = readFileSync(cwdInventory, "utf8")
+    expect(snapshotFiles).toContain("./src/feature.ts")
+    expect(snapshotFiles).not.toContain(SENTINEL_JOURNAL)
+
+    const out = published(runDir, "adversarial-claude.json")
+    expect(out.patch_sha256).toBe(patchSha)
+    expect(out.reviewed_head).toBe(headSha)
+    expect(out.caller_scope).toBe("U5")
+
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("validated_receipt")
+    expect(ev.provider).toBe("claude")
+    expect(ev.route_requested).toBe("claude")
+    expect(ev.prompt_sent).toBe(true)
+    expect(ev.acp_outcome).toBe("end_turn")
+    expect(ev.acpx_exit).toBe(0)
+    expect(ev.message_chunks).toBe(1)
+    expect(ev.usable_receipt).toBe(true)
+    expect(ev.findings_count).toBe(1)
+    expect(ev.failure_class).toBe("none")
+    expect(ev.patch_mode).toBe("caller_patch")
+    expect(ev.patch_sha256).toBe(patchSha)
+    expect(ev.reviewed_head).toBe(headSha)
+    expect(ev.caller_scope).toBe("U5")
+  })
+
+  test("large caller-supplied patch stages exact diff without sentinel journal and keeps read-only permissions", () => {
+    const { repo, baseSha, headSha, patchFile, patchSha } = makeRepoWithSentinelJournal()
+    const sb = sandbox(["antigravity"], agyAcpStream(review({ findings: [] }), "gemini-4-neon"))
+    const stagedDiffCopy = path.join(temp("xmodel-cr-large-diff-"), "captured.diff")
+    const realStub = path.join(sb.bin, "npx-real")
+    rmSync(path.join(sb.bin, "npx"), { force: true })
+    symlinkSync(STUB_NPX, realStub)
+    writeFileSync(
+      path.join(sb.bin, "npx"),
+      [
+        "#!/bin/sh",
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--file" ]; then',
+        `    cp "$(dirname "$a")/review.diff" '${stagedDiffCopy}'`,
+        '    break',
+        '  fi',
+        '  prev="$a"',
+        'done',
+        `exec '${realStub}' "$@"`,
+      ].join("\n") + "\n",
+    )
+    chmodSync(path.join(sb.bin, "npx"), 0o755)
+    replaceTool(sb.bin, "agy", "#!/bin/sh\nexit 0\n")
+
+    const runDir = makeRunDir("Division 1: src/feature.ts behavior change.\n")
+    const r = run(
+      ["claude", "antigravity", baseSha, runDir, `--patch-file=${patchFile}`, `--patch-sha256=${patchSha}`, `--reviewed-head=${headSha}`],
+      runDir,
+      {
+        ...sb.env,
+        CROSS_MODEL_FIXED_ROUTE: "antigravity",
+        CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+        CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+        CROSS_MODEL_INLINE_MAX_TOKENS: "1",
+      },
+      repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    const args = argv(sb)
+    expect(args).toContain("--approve-reads")
+    expect(args).toContain("--non-interactive-permissions")
+    expect(args).toContain("deny")
+    for (const bad of NEVER_FLAGS) expect(args).not.toContain(bad)
+
+    const deliveredDiff = readFileSync(stagedDiffCopy)
+    expect(createHash("sha256").update(deliveredDiff).digest("hex")).toBe(patchSha)
+    expect(deliveredDiff.toString("utf8")).not.toContain(SENTINEL_JOURNAL)
+    expect(deliveredDiff.toString("utf8")).not.toContain(SENTINEL_TOKEN)
+    expect(prompt(sb, 1)).toContain("isolated read-only snapshot")
+
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("validated_receipt")
+    expect(ev.usable_receipt).toBe(true)
+    expect(ev.findings_count).toBe(0)
+    expect(ev.message_chunks).toBe(1)
+    expect(ev.model_requested).toBe("gemini-4-neon")
+    expect(ev.model_actual).toBe("gemini-4-neon")
+    expect(ev.patch_mode).toBe("caller_patch")
+    expect(ev.patch_sha256).toBe(patchSha)
+  })
+
+  test.each([
+    ["digest mismatch", "patch_integrity", (f: ReturnType<typeof makeRepoWithSentinelJournal>) => ["--patch-file", f.patchFile, "--patch-sha256", "0".repeat(64)]],
+    ["missing patch file", "patch_integrity", (f: ReturnType<typeof makeRepoWithSentinelJournal>) => ["--patch-file", "/no/such/patch.diff", "--patch-sha256", f.patchSha]],
+    ["patch-file without patch-sha256", "patch_integrity", (f: ReturnType<typeof makeRepoWithSentinelJournal>) => ["--patch-file", f.patchFile]],
+    ["patch-sha256 without patch-file", "patch_integrity", (f: ReturnType<typeof makeRepoWithSentinelJournal>) => ["--patch-sha256", f.patchSha]],
+    ["empty --patch-file flag", "patch_integrity", () => ["--patch-file", ""]],
+    ["empty --patch-file= flag", "patch_integrity", () => ["--patch-file="]],
+    ["empty --patch-sha256= flag", "patch_integrity", () => ["--patch-sha256="]],
+    ["empty --reviewed-head flag", "scope_invalid", () => ["--reviewed-head", ""]],
+    ["empty --reviewed-head= flag", "scope_invalid", () => ["--reviewed-head="]],
+    ["reviewed-head mismatch", "scope_invalid", (f: ReturnType<typeof makeRepoWithSentinelJournal>) => ["--patch-file", f.patchFile, "--patch-sha256", f.patchSha, "--reviewed-head", f.baseSha]],
+  ])("caller-supplied patch fails before egress on %s", (_label, expectedClass, buildFlags) => {
+    const fixture = makeRepoWithSentinelJournal()
+    const sb = sandbox(["claude"])
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", fixture.baseSha, runDir, ...buildFlags(fixture)],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      fixture.repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(0)
+    expect(peerOutputs(r.files)).toEqual([])
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("preflight_failed")
+    expect(ev.prompt_sent).toBe(false)
+    expect(ev.usable_receipt).toBe(false)
+    expect(ev.failure_class).toBe(expectedClass)
+    expect(ev.reviewed_head).toBeNull()
+  })
+
+  test("rejects caller-supplied patch containing path traversal before egress", () => {
+    const fixture = makeRepoWithSentinelJournal()
+    const badPatch = "diff --git a/../../etc/passwd b/../../etc/passwd\n--- a/../../etc/passwd\n+++ b/../../etc/passwd\n@@ -1 +1 @@\n-a\n+b\n"
+    const badFile = path.join(temp("xmodel-cr-bad-patch-"), "bad.patch")
+    writeFileSync(badFile, badPatch)
+    const badSha = createHash("sha256").update(badPatch).digest("hex")
+    const sb = sandbox(["claude"])
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", fixture.baseSha, runDir, "--patch-file", badFile, "--patch-sha256", badSha],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      fixture.repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(0)
+    expect(peerOutputs(r.files)).toEqual([])
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("preflight_failed")
+    expect(ev.prompt_sent).toBe(false)
+    expect(ev.failure_class).toBe("scope_invalid")
+  })
+
+  test("peer evidence distinguishes valid empty findings from zero delivered reply chunks", () => {
+    const sb = sandbox(["claude"], acpStream({ text: review({ findings: [] }) }))
+    const runDir = makeRunDir()
+    const r = run(["codex", "claude", "HEAD", runDir], runDir, sb.env)
+    expect(r.files).toContain("adversarial-claude.json")
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("validated_receipt")
+    expect(ev.usable_receipt).toBe(true)
+    expect(ev.findings_count).toBe(0)
+    expect(ev.message_chunks).toBe(1)
+    expect(ev.failure_class).toBe("none")
+  })
+
+  test("peer evidence classifies end_turn + exit 5 + zero chunks as permission_denied with unknown category", () => {
+    const sb = sandbox(["agy"], acpStream({ stopReason: "end_turn", exit: 5 }))
+    const runDir = makeRunDir()
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_FIXED_ROUTE: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-neon",
+    })
+    expect(peerOutputs(r.files)).toEqual([])
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("sent_no_usable_reply")
+    expect(ev.prompt_sent).toBe(true)
+    expect(ev.acp_outcome).toBe("end_turn")
+    expect(ev.acpx_exit).toBe(5)
+    expect(ev.message_chunks).toBe(0)
+    expect(ev.usable_receipt).toBe(false)
+    expect(ev.permission_category).toBe("unknown")
+    expect(ev.failure_class).toBe("permission_denied")
+  })
+
+  test("peer evidence classifies schema-invalid reply as parser_rejection and redacts reply body, stderr, and URLs", () => {
+    const secretReply = "SECRET_REPLY_BODY https://internal.example.invalid/token=xyz123"
+    const secretStderr = "RAW_STDERR_CREDENTIAL=sk-secret-999"
+    const sb = sandbox(["claude"], acpStream({ text: secretReply, stderr: secretStderr }))
+    const runDir = makeRunDir()
+    const r = run(["codex", "claude", "HEAD", runDir], runDir, sb.env)
+    expect(peerOutputs(r.files)).toEqual([])
+    const rawEv = readFileSync(path.join(runDir, "adversarial-peer-evidence.json"), "utf8")
+    expect(rawEv).not.toContain("SECRET_REPLY_BODY")
+    expect(rawEv).not.toContain("internal.example.invalid")
+    expect(rawEv).not.toContain("RAW_STDERR_CREDENTIAL")
+    expect(rawEv).not.toContain("sk-secret-999")
+    const ev = JSON.parse(rawEv)
+    expect(ev.status).toBe("schema_invalid_reply")
+    expect(ev.prompt_sent).toBe(true)
+    expect(ev.message_chunks).toBe(1)
+    expect(ev.usable_receipt).toBe(false)
+    expect(ev.failure_class).toBe("parser_rejection")
+  })
+
+  test("peer evidence classifies pre-egress fixed model refusal without sending a prompt", () => {
+    const sb = sandbox(ANTIGRAVITY_BINS, unadvertisedStream("gemini-4-argon", "gemini-3.8-flash"))
+    const runDir = makeRunDir()
+    const r = run(["claude", "antigravity", "HEAD", runDir], runDir, {
+      ...sb.env,
+      CROSS_MODEL_FIXED_ROUTE: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE_TARGET: "antigravity",
+      CROSS_MODEL_MODEL_OVERRIDE: "gemini-4-argon",
+    })
+    expect(peerOutputs(r.files)).toEqual([])
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("preflight_failed")
+    expect(ev.prompt_sent).toBe(false)
+    expect(ev.usable_receipt).toBe(false)
+    expect(ev.failure_class).toBe("model_refused")
+  })
+
+  test("broken jq shim in untrusted launch dir falls back to a later working jq on PATH", () => {
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    const brokenShimDir = temp("xmodel-cr-broken-mise-")
+    writeFileSync(
+      path.join(brokenShimDir, "jq"),
+      "#!/bin/sh\necho 'mise ERROR untrusted config' >&2\nexit 1\n",
+    )
+    chmodSync(path.join(brokenShimDir, "jq"), 0o755)
+
+    const runDirOk = makeRunDir()
+    const rOk = run(["codex", "claude", "HEAD", runDirOk], runDirOk, {
+      ...sb.env,
+      PATH: `${brokenShimDir}:${sb.bin}`,
+    })
+    expect(rOk.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    expect(rOk.files).toContain("adversarial-claude.json")
+    expect(published(runDirOk, "adversarial-peer-evidence.json").status).toBe("validated_receipt")
+  })
+
+  test("broken jq shim with no working jq on PATH classifies parser_setup before egress without blaming peer", () => {
+    const brokenShimDir = temp("xmodel-cr-broken-mise-only-")
+    writeFileSync(
+      path.join(brokenShimDir, "jq"),
+      "#!/bin/sh\necho 'mise ERROR untrusted config' >&2\nexit 1\n",
+    )
+    chmodSync(path.join(brokenShimDir, "jq"), 0o755)
+
+    const sbBrokenOnly = sandbox(["claude"], acpStream({ text: review() }), ["jq"])
+    const runDirFail = makeRunDir()
+    const rFail = run(["codex", "claude", "HEAD", runDirFail], runDirFail, {
+      ...sbBrokenOnly.env,
+      PATH: `${brokenShimDir}:${sbBrokenOnly.bin}`,
+    })
+    expect(rFail.code).toBe(0)
+    expect(calls(sbBrokenOnly)).toBe(0)
+    expect(peerOutputs(rFail.files)).toEqual([])
+    expect(rFail.stderr).toContain("parser_setup")
+    const evFail = published(runDirFail, "adversarial-peer-evidence.json")
+    expect(evFail.status).toBe("preflight_failed")
+    expect(evFail.prompt_sent).toBe(false)
+    expect(evFail.usable_receipt).toBe(false)
+    expect(evFail.failure_class).toBe("parser_setup")
+  })
+
+  test("caller-supplied patch ignores hunk body --- / +++ lines and stages unquoted paths with spaces", () => {
+    const repo = temp("xmodel-cr-hunk-space-repo-")
+    fixtureGit(repo, "init", "-b", "main")
+    fixtureGit(repo, "config", "user.email", "test@test")
+    fixtureGit(repo, "config", "user.name", "test")
+    mkdirSync(path.join(repo, "src"), { recursive: true })
+    mkdirSync(path.join(repo, "docs/dev/plans"), { recursive: true })
+    writeFileSync(
+      path.join(repo, "src/my query.sql"),
+      "-- /tmp/old\n-- ..\n-- docs/dev/plans/review-journal.md\nSELECT 1;\n",
+    )
+    writeFileSync(path.join(repo, ".env"), "SECRET_ENV_VALUE=do-not-copy\n")
+    writeFileSync(path.join(repo, "docs/dev/plans/review-journal.md"), "EXCLUDED_JOURNAL_SECRET\n")
+    fixtureGit(repo, "add", "src/my query.sql", ".env", "docs/dev/plans/review-journal.md")
+    fixtureGit(repo, "commit", "-m", "base")
+    const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim()
+
+    // Deleting lines starting with `-- ` emits `--- ` inside the hunk body; adding `++ .env` emits `+++ .env`.
+    writeFileSync(path.join(repo, "src/my query.sql"), "++ .env\nSELECT 2;\n")
+    fixtureGit(repo, "add", "src/my query.sql")
+    fixtureGit(repo, "commit", "-m", "update query")
+
+    const patchBytes = spawnSync(
+      "git",
+      ["diff", "--no-ext-diff", "--no-color", baseSha, "HEAD", "--", "src/my query.sql"],
+      { cwd: repo },
+    ).stdout
+    expect(patchBytes.toString("utf8")).toContain("--- /tmp/old")
+    expect(patchBytes.toString("utf8")).toContain("--- docs/dev/plans/review-journal.md")
+    expect(patchBytes.toString("utf8")).toContain("+++ .env")
+
+    const patchFile = path.join(temp("xmodel-cr-hunk-patch-"), "hunk.patch")
+    writeFileSync(patchFile, patchBytes)
+    const patchSha = createHash("sha256").update(patchBytes).digest("hex")
+
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    const cwdInventory = path.join(temp("xmodel-cr-hunk-inv-"), "files.txt")
+    const realStub = path.join(sb.bin, "npx-real")
+    rmSync(path.join(sb.bin, "npx"), { force: true })
+    symlinkSync(STUB_NPX, realStub)
+    writeFileSync(
+      path.join(sb.bin, "npx"),
+      [
+        "#!/bin/sh",
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--cwd" ]; then',
+        `    python3 -c 'import os, sys; root=sys.argv[1]; print("\\n".join(sorted("./" + os.path.relpath(os.path.join(dp, f), root) for dp, _, fs in os.walk(root) for f in fs)))' "$a" > '${cwdInventory}'`,
+        '    break',
+        '  fi',
+        '  prev="$a"',
+        'done',
+        `exec '${realStub}' "$@"`,
+      ].join("\n") + "\n",
+    )
+    chmodSync(path.join(sb.bin, "npx"), 0o755)
+
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", baseSha, runDir, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    expect(r.files).toContain("adversarial-claude.json")
+    const snapshotFiles = readFileSync(cwdInventory, "utf8").trim().split("\n")
+    expect(snapshotFiles).toEqual(["./src/my query.sql"])
+  })
+
+  test("caller-supplied patch snapshot skips leaf and intermediate directory symlinks and enforces 0400 mode", () => {
+    const repo = temp("xmodel-cr-symlink-repo-")
+    fixtureGit(repo, "init", "-b", "main")
+    fixtureGit(repo, "config", "user.email", "test@test")
+    fixtureGit(repo, "config", "user.name", "test")
+    mkdirSync(path.join(repo, "src"), { recursive: true })
+    mkdirSync(path.join(repo, "secret-dir"), { recursive: true })
+    writeFileSync(path.join(repo, "src/ok.ts"), "export const v = 1\n")
+    writeFileSync(path.join(repo, ".env"), "TOP_SECRET_SYMLINK_TARGET=1\n")
+    writeFileSync(path.join(repo, "secret-dir/leak.txt"), "DIR_SYMLINK_SECRET=1\n")
+    fixtureGit(repo, "add", "src/ok.ts", ".env", "secret-dir/leak.txt")
+    fixtureGit(repo, "commit", "-m", "base")
+    const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim()
+
+    writeFileSync(path.join(repo, "src/ok.ts"), "export const v = 2\n")
+    symlinkSync("../.env", path.join(repo, "src/env-link"))
+    symlinkSync("../secret-dir", path.join(repo, "src/dir-link"))
+    fixtureGit(repo, "add", "src/ok.ts", "src/env-link")
+    fixtureGit(repo, "commit", "-m", "add symlink")
+
+    const realDiff = spawnSync(
+      "git",
+      ["diff", "--no-ext-diff", "--no-color", baseSha, "HEAD", "--", "src/ok.ts", "src/env-link"],
+      { cwd: repo },
+    ).stdout.toString("utf8")
+    // Also include a synthetic patch entry referencing a file through the intermediate symlink directory.
+    const patchText =
+      realDiff +
+      "diff --git a/src/dir-link/leak.txt b/src/dir-link/leak.txt\n--- a/src/dir-link/leak.txt\n+++ b/src/dir-link/leak.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    const patchFile = path.join(temp("xmodel-cr-symlink-patch-"), "sym.patch")
+    writeFileSync(patchFile, patchText)
+    const patchSha = createHash("sha256").update(patchText).digest("hex")
+
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    const cwdInventory = path.join(temp("xmodel-cr-symlink-inv-"), "files.txt")
+    const realStub = path.join(sb.bin, "npx-real")
+    rmSync(path.join(sb.bin, "npx"), { force: true })
+    symlinkSync(STUB_NPX, realStub)
+    writeFileSync(
+      path.join(sb.bin, "npx"),
+      [
+        "#!/bin/sh",
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--cwd" ]; then',
+        `    python3 -c 'import os, stat, sys; root=sys.argv[1]; print("\\n".join(sorted("./" + os.path.relpath(os.path.join(dp, f), root) + ":" + oct(stat.S_IMODE(os.stat(os.path.join(dp, f)).st_mode)) for dp, _, fs in os.walk(root) for f in fs)))' "$a" > '${cwdInventory}'`,
+        '    break',
+        '  fi',
+        '  prev="$a"',
+        'done',
+        `exec '${realStub}' "$@"`,
+      ].join("\n") + "\n",
+    )
+    chmodSync(path.join(sb.bin, "npx"), 0o755)
+
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", baseSha, runDir, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    const snapshotFiles = readFileSync(cwdInventory, "utf8").trim().split("\n")
+    expect(snapshotFiles).toEqual(["./src/ok.ts:0o400"])
+  })
+
+  test.each([
+    ["case-insensitive .GIT/config", ".GIT/config", "scope_invalid"],
+    ["nested sub/.git/config", "sub/.git/config", "scope_invalid"],
+    ["trailing-dot .git./config", ".git./config", "scope_invalid"],
+    ["Windows backslash traversal", "..\\etc\\passwd", "scope_invalid"],
+    ["Windows drive-letter path", "C:/Windows/win.ini", "scope_invalid"],
+    ["relative-prefix drive-letter path", "./C:/Windows/win.ini", "scope_invalid"],
+    ["nested drive-letter path", "sub/C:/Windows/win.ini", "scope_invalid"],
+    ["C-quoted traversal path", '"a/../../etc/passwd"', "scope_invalid"],
+  ])("caller-supplied patch rejects %s before egress", (_label, badPath, expectedClass) => {
+    const fixture = makeRepoWithSentinelJournal()
+    const left = badPath.startsWith('"') ? badPath : `a/${badPath}`
+    const right = badPath.startsWith('"') ? badPath.replace('"a/', '"b/') : `b/${badPath}`
+    const badPatch = `diff --git ${left} ${right}\n--- ${left}\n+++ ${right}\n@@ -1 +1 @@\n-a\n+b\n`
+    const badFile = path.join(temp("xmodel-cr-bad-path-"), "bad.patch")
+    writeFileSync(badFile, badPatch)
+    const badSha = createHash("sha256").update(badPatch).digest("hex")
+    const sbBad = sandbox(["claude"])
+    const badRunDir = makeRunDir()
+    const rBad = run(
+      ["codex", "claude", fixture.baseSha, badRunDir, "--patch-file", badFile, "--patch-sha256", badSha],
+      badRunDir,
+      { ...sbBad.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      fixture.repo,
+    )
+    expect(rBad.code).toBe(0)
+    expect(calls(sbBad)).toBe(0)
+    const ev = published(badRunDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("preflight_failed")
+    expect(ev.prompt_sent).toBe(false)
+    expect(ev.failure_class).toBe(expectedClass)
+  })
+
+  test("caller-supplied patch rejects non-diff and degenerate /dev/null-only patches before egress", () => {
+    const fixture = makeRepoWithSentinelJournal()
+    const degeneratePatch = "--- /dev/null\n+++ /dev/null\n@@ -0,0 +0,0 @@\n"
+    const patchFile = path.join(temp("xmodel-cr-degen-patch-"), "degen.patch")
+    writeFileSync(patchFile, degeneratePatch)
+    const patchSha = createHash("sha256").update(degeneratePatch).digest("hex")
+    const sb = sandbox(["claude"])
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", fixture.baseSha, runDir, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      fixture.repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(0)
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("preflight_failed")
+    expect(ev.failure_class).toBe("patch_integrity")
+  })
+
+  test("caller-supplied patch handles non-LF separators (CR/FF/U+2028) inside hunk bodies without desyncing snapshot isolation", () => {
+    const repo = temp("xmodel-cr-nonlf-repo-")
+    fixtureGit(repo, "init", "-b", "main")
+    fixtureGit(repo, "config", "user.email", "test@test")
+    fixtureGit(repo, "config", "user.name", "test")
+    mkdirSync(path.join(repo, "src"), { recursive: true })
+    writeFileSync(path.join(repo, "src/sep.ts"), "export const s = 'old'\n")
+    writeFileSync(path.join(repo, ".env"), "NON_LF_ENV_SECRET=1\n")
+    fixtureGit(repo, "add", "src/sep.ts", ".env")
+    fixtureGit(repo, "commit", "-m", "base")
+    const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim()
+
+    // Embed bare CR, form feed, and U+2028 inside a single LF-terminated line followed by `++ .env`.
+    writeFileSync(path.join(repo, "src/sep.ts"), "export const s = 'a\rb\fc\u2028d'\n++ .env\n")
+    fixtureGit(repo, "add", "src/sep.ts")
+    fixtureGit(repo, "commit", "-m", "non-lf hunk")
+
+    const patchBytes = spawnSync("git", ["diff", "--no-ext-diff", "--no-color", baseSha, "HEAD", "--", "src/sep.ts"], {
+      cwd: repo,
+    }).stdout
+    const patchFile = path.join(temp("xmodel-cr-nonlf-patch-"), "nonlf.patch")
+    writeFileSync(patchFile, patchBytes)
+    const patchSha = createHash("sha256").update(patchBytes).digest("hex")
+
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    const cwdInventory = path.join(temp("xmodel-cr-nonlf-inv-"), "files.txt")
+    const realStub = path.join(sb.bin, "npx-real")
+    rmSync(path.join(sb.bin, "npx"), { force: true })
+    symlinkSync(STUB_NPX, realStub)
+    writeFileSync(
+      path.join(sb.bin, "npx"),
+      [
+        "#!/bin/sh",
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--cwd" ]; then',
+        `    python3 -c 'import os, sys; root=sys.argv[1]; print("\\n".join(sorted("./" + os.path.relpath(os.path.join(dp, f), root) for dp, _, fs in os.walk(root) for f in fs)))' "$a" > '${cwdInventory}'`,
+        '    break',
+        '  fi',
+        '  prev="$a"',
+        'done',
+        `exec '${realStub}' "$@"`,
+      ].join("\n") + "\n",
+    )
+    chmodSync(path.join(sb.bin, "npx"), 0o755)
+
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", baseSha, runDir, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    expect(readFileSync(cwdInventory, "utf8").trim().split("\n")).toEqual(["./src/sep.ts"])
+  })
+
+  test("caller-supplied patch handles case-only rename without crashing on case-insensitive filesystems", () => {
+    const repo = temp("xmodel-cr-case-rename-repo-")
+    fixtureGit(repo, "init", "-b", "main")
+    fixtureGit(repo, "config", "user.email", "test@test")
+    fixtureGit(repo, "config", "user.name", "test")
+    mkdirSync(path.join(repo, "src"), { recursive: true })
+    writeFileSync(path.join(repo, "src/Widget.ts"), "export const widget = 1\n")
+    fixtureGit(repo, "add", "src/Widget.ts")
+    fixtureGit(repo, "commit", "-m", "base")
+    const baseSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).stdout.trim()
+
+    fixtureGit(repo, "mv", "-f", "src/Widget.ts", "src/widget.ts")
+    writeFileSync(path.join(repo, "src/widget.ts"), "export const widget = 2\n")
+    fixtureGit(repo, "add", "-A")
+    fixtureGit(repo, "commit", "-m", "case-only rename")
+
+    const patchBytes = spawnSync("git", ["diff", "--no-ext-diff", "--no-color", baseSha, "HEAD"], {
+      cwd: repo,
+    }).stdout
+    const patchFile = path.join(temp("xmodel-cr-case-patch-"), "case.patch")
+    writeFileSync(patchFile, patchBytes)
+    const patchSha = createHash("sha256").update(patchBytes).digest("hex")
+
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    const cwdInventory = path.join(temp("xmodel-cr-case-inv-"), "files.txt")
+    const realStub = path.join(sb.bin, "npx-real")
+    rmSync(path.join(sb.bin, "npx"), { force: true })
+    symlinkSync(STUB_NPX, realStub)
+    writeFileSync(
+      path.join(sb.bin, "npx"),
+      [
+        "#!/bin/sh",
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--cwd" ]; then',
+        `    python3 -c 'import os, sys; root=sys.argv[1]; print("\\n".join(sorted("./" + os.path.relpath(os.path.join(dp, f), root) for dp, _, fs in os.walk(root) for f in fs)))' "$a" > '${cwdInventory}'`,
+        '    break',
+        '  fi',
+        '  prev="$a"',
+        'done',
+        `exec '${realStub}' "$@"`,
+      ].join("\n") + "\n",
+    )
+    chmodSync(path.join(sb.bin, "npx"), 0o755)
+
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", baseSha, runDir, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    expect(r.files).toContain("adversarial-claude.json")
+    expect(published(runDir, "adversarial-peer-evidence.json").status).toBe("validated_receipt")
+    expect(readFileSync(cwdInventory, "utf8").trim().split("\n")).toEqual(["./src/widget.ts"])
+  })
+
+  test("resolve_python probes launch PWD rather than repo root when launched from an untrusted subdirectory", () => {
+    const { repo, baseSha } = makeRepoWithSentinelJournal()
+    const subDir = path.join(repo, "sub-untrusted")
+    mkdirSync(subDir, { recursive: true })
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    const shimDir = temp("xmodel-cr-py-shim-")
+    // This python3 shim succeeds in REPO_ROOT (matching the old broken probe) but fails in subDir (actual $PWD).
+    writeFileSync(
+      path.join(shimDir, "python3"),
+      `#!/bin/sh\nif [ "$PWD" = "${realpathSync(subDir)}" ] || [ "$PWD" = "${subDir}" ]; then echo 'mise ERROR untrusted config' >&2; exit 1; fi\nexec "${path.join(sb.bin, "python3")}" "$@"\n`,
+    )
+    chmodSync(path.join(shimDir, "python3"), 0o755)
+
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", baseSha, runDir],
+      runDir,
+      { ...sb.env, PATH: `${shimDir}:${sb.bin}` },
+      subDir,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(1)
+    expect(r.files).toContain("adversarial-claude.json")
+    expect(published(runDir, "adversarial-peer-evidence.json").status).toBe("validated_receipt")
+  })
+
+  test("post-RUN_DIR preflight skips emit evidence, keep unvalidated fields null, and redact URIs, Bearer, key=val, newlines, and >200 chars", () => {
+    const sb = sandbox(["claude"])
+    const runDirUnattested = makeRunDir()
+    const rUnattested = run(["unknown", "claude", "HEAD", runDirUnattested], runDirUnattested, sb.env)
+    expect(rUnattested.code).toBe(0)
+    expect(calls(sb)).toBe(0)
+    const evUnattested = published(runDirUnattested, "adversarial-peer-evidence.json")
+    expect(evUnattested.status).toBe("preflight_failed")
+    expect(evUnattested.prompt_sent).toBe(false)
+    expect(evUnattested.failure_class).toBe("scope_invalid")
+
+    // Unknown --flag=value must never echo its '=value' payload into stderr or evidence.
+    const runDirUnknownVal = makeRunDir()
+    const rUnknownVal = run(
+      ["codex", "claude", "HEAD", runDirUnknownVal, "--bogus=https://secret.example.invalid/token=abc123"],
+      runDirUnknownVal,
+      sb.env,
+    )
+    expect(rUnknownVal.code).toBe(0)
+    expect(rUnknownVal.stderr).not.toContain("secret.example.invalid")
+    const evUnknownVal = published(runDirUnknownVal, "adversarial-peer-evidence.json")
+    expect(evUnknownVal.failure_reason).toBe("unknown option '--bogus'")
+
+    // Invalid CROSS_MODEL_FIXED_ROUTE must never leak into route_requested.
+    const runDirBadRoute = makeRunDir()
+    run(["codex", "claude", "HEAD", runDirBadRoute], runDirBadRoute, {
+      ...sb.env,
+      CROSS_MODEL_FIXED_ROUTE: "https://user:secret@host.invalid/tok",
+    })
+    const evBadRoute = published(runDirBadRoute, "adversarial-peer-evidence.json")
+    expect(evBadRoute.failure_class).toBe("transport_preflight")
+    expect(evBadRoute.route_requested).toBeNull()
+
+    // Early --scope rejection must leave all unvalidated CLI fields (caller_scope, patch_sha256, reviewed_head) null.
+    const runDirEarlyFail = makeRunDir()
+    run(
+      [
+        "codex",
+        "claude",
+        "HEAD",
+        runDirEarlyFail,
+        "--scope",
+        "line1\nline2",
+        "--patch-sha256",
+        "NOT_HEX_SECRET",
+        "--reviewed-head",
+        "https://secret.invalid/tok",
+      ],
+      runDirEarlyFail,
+      sb.env,
+    )
+    const evEarlyFail = published(runDirEarlyFail, "adversarial-peer-evidence.json")
+    expect(evEarlyFail.failure_class).toBe("scope_invalid")
+    expect(evEarlyFail.caller_scope).toBeNull()
+    expect(evEarlyFail.patch_sha256).toBeNull()
+    expect(evEarlyFail.reviewed_head).toBeNull()
+
+    // Exercise redact_reason() directly with mixed-case URI, Bearer token, token=/api_key=, newline, and >200 chars.
+    const redactFnSrc = blockBetween(SCRIPT, "redact_reason() {", "\n}\n") + "\n}\n"
+    const rawReason = `HTTPS://secret.example.invalid/tok Bearer sk-live-999 token=xyz api_key=abc\n${"x".repeat(220)}`
+    const redacted = spawnSync("bash", ["-c", `${redactFnSrc}\nredact_reason "$1"`, "--", rawReason], {
+      encoding: "utf8",
+    })
+    expect(redacted.status).toBe(0)
+    expect(redacted.stdout).toContain("<redacted-url>")
+    expect(redacted.stdout).toContain("Bearer <redacted>")
+    expect(redacted.stdout).toContain("token=<redacted>")
+    expect(redacted.stdout).toContain("api_key=<redacted>")
+    expect(redacted.stdout).not.toContain("secret.example.invalid")
+    expect(redacted.stdout).not.toContain("sk-live-999")
+    expect(redacted.stdout).not.toContain("xyz")
+    expect(redacted.stdout).not.toContain("abc")
+    expect(redacted.stdout).not.toContain("\n")
+    expect(redacted.stdout.endsWith(" ...")).toBe(true)
+    expect(redacted.stdout.length).toBeLessThanOrEqual(200)
+  })
+
+  test("verify_dispatch_inputs blocks egress with patch_integrity if repository HEAD moves after startup validation", () => {
+    const { repo, baseSha, headSha, patchFile, patchSha } = makeRepoWithSentinelJournal()
+    const sb = sandbox(["claude"], acpStream({ text: review() }))
+    const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim()
+    const revParseCountFile = path.join(temp("xmodel-cr-head-drift-"), "count")
+    writeFileSync(revParseCountFile, "0")
+    // Return real HEAD during startup validation, then simulate HEAD moving before pre-egress verify_dispatch_inputs.
+    replaceTool(
+      sb.bin,
+      "git",
+      [
+        "#!/bin/sh",
+        'case " $* " in',
+        '  *" rev-parse --verify --quiet HEAD "*)',
+        `    n=$(cat '${revParseCountFile}')`,
+        '    n=$((n + 1))',
+        `    printf '%s' "$n" > '${revParseCountFile}'`,
+        '    if [ "$n" -ge 2 ]; then',
+        `      printf '%s\\n' '${baseSha}'`,
+        '      exit 0',
+        '    fi',
+        '    ;;',
+        'esac',
+        `exec '${realGit}' "$@"`,
+      ].join("\n") + "\n",
+    )
+    const runDir = makeRunDir()
+    const r = run(
+      ["codex", "claude", baseSha, runDir, "--patch-file", patchFile, "--patch-sha256", patchSha, "--reviewed-head", headSha],
+      runDir,
+      { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      repo,
+    )
+    expect(r.code).toBe(0)
+    expect(calls(sb)).toBe(0)
+    expect(peerOutputs(r.files)).toEqual([])
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("preflight_failed")
+    expect(ev.prompt_sent).toBe(false)
+    expect(ev.failure_class).toBe("patch_integrity")
+  })
+
+  test("SIGTERM during HTTP 529 overload retry handshake preserves Attempt 1 post-egress evidence", async () => {
+    const sb = sandbox(["claude"])
+    const startedMarker = path.join(temp("xmodel-cr-sigterm-retry-"), "started")
+    const pidFile = path.join(temp("xmodel-cr-sigterm-retry-pid-"), "pid")
+    const attemptFile = path.join(temp("xmodel-cr-sigterm-retry-attempt-"), "attempt")
+    writeFileSync(attemptFile, "0")
+    const overloadedFile = `${streamSequence(OVERLOADED)}.1.stdout`
+    const initFrame = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: { protocolVersion: 1 },
+    })
+    replaceTool(
+      sb.bin,
+      "npx",
+      [
+        "#!/bin/sh",
+        `n=$(cat '${attemptFile}')`,
+        'n=$((n + 1))',
+        `printf '%s' "$n" > '${attemptFile}'`,
+        'if [ "$n" -eq 1 ]; then',
+        `  cat '${overloadedFile}'`,
+        '  exit 1',
+        'fi',
+        `printf '%s\\n' '${initFrame}'`,
+        'sleep 30 &',
+        'child=$!',
+        `echo "$child" > '${pidFile}'`,
+        `echo ready > '${startedMarker}'`,
+        'wait "$child"',
+      ].join("\n") + "\n",
+    )
+    const runDir = makeRunDir()
+    const child = spawn("bash", [SCRIPT, "codex", "claude", "HEAD", runDir], {
+      cwd: dirtyFixtureRepo(),
+      env: { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude", CROSS_MODEL_TRANSIENT_RETRY_DELAY_SECS: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    try {
+      const deadline = Date.now() + 8000
+      while (!existsSync(startedMarker) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      expect(existsSync(startedMarker)).toBe(true)
+      child.kill("SIGTERM")
+      const code = await new Promise<number | null>((resolve) => child.on("close", resolve))
+      expect(code).toBe(0)
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL")
+    }
+    const sleeperPid = Number(readFileSync(pidFile, "utf8").trim())
+    expect(await survivors([sleeperPid])).toEqual([])
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe("sent_no_usable_reply")
+    expect(ev.prompt_sent).toBe(true)
+    expect(ev.acp_outcome).toBe("error")
+    expect(ev.acpx_exit).toBe(1)
+    expect(ev.usable_receipt).toBe(false)
+    expect(ev.failure_class).toBe("transport_error")
+  })
+
+  test.each([
+    ["pre-egress", "", "preflight_failed", false],
+    [
+      "post-egress",
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/prompt",
+        params: { sessionId: "s-1", prompt: [{ type: "text", text: "review" }] },
+      }),
+      "sent_no_usable_reply",
+      true,
+    ],
+  ])("SIGTERM reap (%s) kills peer group and writes accurate evidence before exiting", async (_label, stdoutFrame, expectedStatus, expectedPromptSent) => {
+    const sb = sandbox(["claude"])
+    const startedMarker = path.join(temp("xmodel-cr-sigterm-"), "started")
+    const pidFile = path.join(temp("xmodel-cr-sigterm-pid-"), "pid")
+    const emitLine = stdoutFrame ? `printf '%s\\n' '${stdoutFrame}'\n` : ""
+    replaceTool(
+      sb.bin,
+      "npx",
+      `#!/bin/sh\n${emitLine}sleep 30 &\nchild=$!\necho "$child" > '${pidFile}'\necho ready > '${startedMarker}'\nwait "$child"\n`,
+    )
+    const runDir = makeRunDir()
+    const child = spawn("bash", [SCRIPT, "codex", "claude", "HEAD", runDir], {
+      cwd: dirtyFixtureRepo(),
+      env: { ...sb.env, CROSS_MODEL_FIXED_ROUTE: "claude" },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    try {
+      const deadline = Date.now() + 5000
+      while (!existsSync(startedMarker) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 25))
+      }
+      expect(existsSync(startedMarker)).toBe(true)
+      child.kill("SIGTERM")
+      const code = await new Promise<number | null>((resolve) => child.on("close", resolve))
+      expect(code).toBe(0)
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL")
+    }
+    const sleeperPid = Number(readFileSync(pidFile, "utf8").trim())
+    expect(await survivors([sleeperPid])).toEqual([])
+    const ev = published(runDir, "adversarial-peer-evidence.json")
+    expect(ev.status).toBe(expectedStatus)
+    expect(ev.prompt_sent).toBe(expectedPromptSent)
+    expect(ev.usable_receipt).toBe(false)
+    expect(ev.failure_class).toBe("transport_error")
+    expect(ev.failure_reason).toContain("terminated by signal")
   })
 })

@@ -2249,4 +2249,47 @@ describe("ce-code-review adversarial defensive boundary, caller-supplied patch, 
     expect(persona).toMatch(/Security exploit development[^\n]*neither required nor permitted/i)
     expect(persona).toMatch(/report that limit in `residual_risks` or `testing_gaps` instead of manufacturing evidence/i)
   })
+
+  test("references document caller-supplied exact patch binding and structured redacted peer evidence", async () => {
+    const modes = await readRepoFile("skills/ce-code-review/references/modes-and-output.md")
+    const scope = await readRepoFile("skills/ce-code-review/references/scope.md")
+    const peerRef = await readRepoFile("skills/ce-code-review/references/cross-model-review.md")
+    const recovery = await readRepoFile("skills/ce-code-review/references/cross-model-recovery.md")
+    const finishInput = await readRepoFile("skills/ce-code-review/references/finish-input.md")
+
+    expect(modes).toContain("`patch_file:<path>`")
+    expect(modes).toContain("`patch_sha256:<hex>`")
+    expect(modes).toContain("`reviewed_head:<sha>`")
+    expect(modes).toContain("`scope:<label>`")
+    expect(modes).toContain("validated_receipt | preflight_failed | sent_no_usable_reply | schema_invalid_reply | local_fallback | not_selected")
+    expect(modes).toContain("parser_setup")
+    expect(modes).toContain("parser_rejection")
+
+    expect(scope).toContain("patch_file:")
+    expect(scope).toContain("patch_sha256:")
+    expect(scope).toMatch(/never regenerate a wider `git diff \$BASE`/i)
+    expect(scope).toContain("--patch-file")
+
+    expect(peerRef).toContain("--patch-file")
+    expect(peerRef).toContain("--patch-sha256")
+    expect(peerRef).toContain("adversarial-peer-evidence.json")
+    expect(peerRef).toMatch(/isolat(?:es|ed)[^\n]*read-only snapshot/i)
+
+    expect(recovery).toContain("adversarial-peer-evidence.json")
+    expect(recovery).toContain("parser_setup")
+    expect(recovery).toContain("parser_rejection")
+    expect(recovery).toContain("--patch-file")
+    expect(recovery).toContain("--patch-sha256")
+    expect(recovery).toMatch(/isolated read-only snapshot/i)
+
+    const guide = await readRepoFile("docs/guides/ce-code-review.md")
+    expect(guide).toContain("`patch_file:<path>`")
+    expect(guide).toContain("`patch_sha256:<hex>`")
+    expect(guide).toContain("`reviewed_head:<sha>`")
+    expect(guide).toContain("`scope:<label>`")
+    expect(guide).toMatch(/isolated read-only snapshot/i)
+
+    expect(finishInput).toContain('"patch_sha256": null')
+    expect(finishInput).toContain('"evidence":')
+  })
 })

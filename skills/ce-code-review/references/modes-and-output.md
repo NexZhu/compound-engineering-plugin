@@ -15,6 +15,10 @@ Parse the arguments you were invoked with for optional tokens. Strip each recogn
 | `mode:report-only` | `mode:report-only` | **Deprecated — ignored.** Former no-artifacts mode; default behavior is review-only without checkout |
 | `apply:local` | `apply:local` | Explicitly authorize Stage 5c to apply verified findings to the reviewed local checkout. This is authority, not an output mode; bare review remains report-only. |
 | `base:<sha-or-ref>` | `base:abc1234` or `base:origin/main` | Diff base on the **current checkout** (explicit; skips auto base detection) |
+| `patch_file:<path>` | `patch_file:/tmp/u5.patch` | Caller-supplied exact patch file to review instead of regenerating `git diff`. Must be paired with `patch_sha256:` and `base:`; fails closed on missing pair, unreadable file, or digest mismatch. |
+| `patch_sha256:<hex>` | `patch_sha256:0123...abcd` | Expected 64-hex SHA-256 of `patch_file:`; verified before review and again before any peer egress. |
+| `reviewed_head:<sha>` | `reviewed_head:abc1234` | Optional reviewed commit SHA; verified against repository `HEAD` before review and peer egress. |
+| `scope:<label>` | `scope:U5` | Optional single-line caller scope label bound into peer dispatch and redacted evidence. |
 | `plan:<path>` | `plan:<root>/plans/2026-03-25-001-feat-foo-plan.md` | Plan file for requirements verification (explicit). Supports markdown and HTML unified plans. |
 | `plan_group:<label>` | `plan_group:PR2` | With `plan:`, the PR group of a multi-PR plan this diff builds, named by the label that starts its heading (`PR2` in `PR2: Report headline and summary`). Scopes plan completeness to that group (see `references/intent-and-plan.md`). |
 | `depth:full` | `depth:full` | **Force the full spine** — skip the Review depth gate's lite and focused paths. Use when a deep/thorough review is explicitly requested (the one override the gate cannot infer). Does not change conditional selection, merge, or scope on the full path. |
@@ -28,7 +32,7 @@ Parse the arguments you were invoked with for optional tokens. Strip each recogn
 **Mode alias:** `mode:headless` normalizes to `mode:agent`. `mode:agent` + `mode:headless` is not a conflict. `mode:non-interactive` is **not** an alias for `mode:agent` — that token means “suppress prompts” in other CE skills; if it appears here, treat it as an unrecognized, conflicting `mode:` token and stop rather than guessing what was meant.
 
 **Conflicting arguments:** Stop without dispatching reviewers when:
-- Multiple incompatible scope selectors appear together (e.g. `base:` **and** a PR number/branch target — `base:` means "review the current checkout against this base")
+- Multiple incompatible scope selectors appear together (e.g. `base:` **and** a PR number/branch target — `base:` means "review the current checkout against this base"; `patch_file:` / `patch_sha256:` also require `base:` and cannot combine with a PR number or branch target, and supplying only one of `patch_file:` / `patch_sha256:` is an invalid partial patch scope)
 - Multiple distinct `mode:` tokens other than the `mode:agent`/`mode:headless` alias pair
 - `mode:non-interactive` (alone or with other modes) — not valid for this skill; use `mode:agent` for JSON
 - `apply:local` together with `mode:agent` — pipeline handoffs are always report-only
@@ -142,10 +146,37 @@ Minimum shape:
 `peer` tells a caller whether a different-provider peer actually reviewed the change. It is not part of the minimum shape: add it only when this run selected the adversarial lens (the full roster selected it, or the focused path ran), and never on lite. Its shape:
 
 ```json
-"peer": {"outcome": "folded | in-process-fallback | not-run | no-usable-output | failed", "coverage": "<the Coverage sentence for this outcome>"}
+"peer": {
+  "outcome": "folded | in-process-fallback | not-run | no-usable-output | failed",
+  "coverage": "<the Coverage sentence for this outcome>",
+  "evidence": {
+    "status": "validated_receipt | preflight_failed | sent_no_usable_reply | schema_invalid_reply | local_fallback | not_selected",
+    "provider": "<target or null>",
+    "route_requested": "<fixed route or null>",
+    "prompt_sent": "true | false | unknown",
+    "acp_outcome": "<normalized ACP stop reason or null>",
+    "acpx_exit": "<integer or null>",
+    "message_chunks": "<integer or null>",
+    "usable_receipt": "true | false",
+    "permission_category": "<allowlisted tool kind(s), unknown, or null>",
+    "findings_count": "<integer or null>",
+    "model_requested": "<requested model or null>",
+    "model_actual": "<attested model, unverified, or null>",
+    "effort_requested": "<requested effort or null>",
+    "effort_actual": "unverified",
+    "receipt_supported": "true | false | null",
+    "independence_verified": "true | false | null",
+    "failure_class": "none | parser_setup | parser_rejection | patch_integrity | scope_invalid | transport_preflight | model_refused | permission_denied | transport_error | no_reply | unknown",
+    "failure_reason": "<bounded redacted reason or null>",
+    "patch_mode": "caller_patch | base_diff",
+    "patch_sha256": "<64-hex or null>",
+    "reviewed_head": "<sha or null>",
+    "caller_scope": "<label or null>"
+  }
+}
 ```
 
-On the full path, copy `outcome` and `coverage` verbatim from the `peer` record in `finish-input.json`; the focused path fills them from its own fold-in, using the same outcome names and Coverage sentences. `folded` is the only outcome in which a peer artifact was folded into this review. Every other outcome means no peer artifact was folded, and `coverage` says why and what covered the lens instead. An outcome other than `folded` never changes `status`.
+On the full path, copy `outcome` and `coverage` verbatim from the `peer` record in `finish-input.json`, and copy its redacted `evidence` verbatim when present; the focused path fills them from its own fold-in, using the same outcome names, Coverage sentences, and redacted `<run-dir>/adversarial-peer-evidence.json` record (setting `evidence.status` to `"local_fallback"` when the in-process fallback covered the lens after the peer did not produce a usable receipt, while preserving the peer's own redacted `acp_outcome`, `acpx_exit`, `message_chunks`, `usable_receipt: false`, and `failure_class`, or `null` when no peer ran). `folded` is the only outcome in which a peer artifact was folded into this review; valid empty `findings` (`status: "validated_receipt"`, `usable_receipt: true`, `findings_count: 0`) is distinct from zero delivered reply chunks (`message_chunks: 0`, `usable_receipt: false`). Keep `model_requested`/`effort_requested` separate from `model_actual`/`effort_actual`, preserve `parser_setup` vs `parser_rejection` and `unknown` uncaptured events, and retain redacted diagnostic metadata only (never prompts, reply bodies, credentials, raw stderr, full URLs, or environment dumps). Every other outcome means no peer artifact was folded, and `coverage` says why and what covered the lens instead. An outcome other than `folded` never changes `status`.
 
 When Stage 1d staged a review policy, every path adds `coverage.review_policy`: `sources` (the policy file paths read), `removed` and `regraded` (counts), and `not_applied` (policy files the change edited, whose new version this review did not apply).
 

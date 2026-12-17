@@ -1,11 +1,22 @@
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync } from "fs"
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, rmSync } from "fs"
+import { createHash } from "crypto"
 import { tmpdir } from "os"
 import path from "path"
 import { spawnSync } from "node:child_process"
-import { describe, expect, setDefaultTimeout, test } from "bun:test"
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { writeKnowledgeFile } from "./skills/helpers/packs-fixtures"
 
 setDefaultTimeout(20_000)
+
+const tempDirs: string[] = []
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true })
+})
 
 const SKILL_DIR = path.join(process.cwd(), "skills", "ce-code-review")
 const SCOPE_SCRIPT = path.join(SKILL_DIR, "scripts", "review-scope.py")
@@ -26,7 +37,7 @@ function git(cwd: string, ...args: string[]) {
 }
 
 function fixtureRepo() {
-  const dir = mkdtempSync(path.join(tmpdir(), "ce-review-scope-"))
+  const dir = makeTempDir("ce-review-scope-")
   git(dir, "init", "-q")
   git(dir, "config", "user.email", "eval@example.com")
   git(dir, "config", "user.name", "Eval")
@@ -699,6 +710,184 @@ describe("ce-code-review deterministic mechanics", () => {
     expect(scope.changed_files).toEqual([])
     expect(scope.hard_block_full).toBe(true)
     expect(scope.size_band).toBe("unknown")
+  })
+
+  test("scope helper computes exact scope from --patch-file without leaking unrelated worktree changes", () => {
+    const { dir, base } = fixtureRepo()
+    mkdirSync(path.join(dir, "docs/dev/plans"), { recursive: true })
+    mkdirSync(path.join(dir, "db/migrate"), { recursive: true })
+    writeFileSync(path.join(dir, "service.ts"), "export const value = 2\nexport const extra = 3\n")
+    // Excluded review journal and unrelated migration in the same worktree must NOT leak into patch scope.
+    writeFileSync(path.join(dir, "docs/dev/plans/review-log.md"), "# Review journal\n")
+    writeFileSync(path.join(dir, "db/migrate/001_unrelated.rb"), "class Unrelated < ActiveRecord::Migration; end\n")
+    git(dir, "add", ".")
+
+    const patchBytes = spawnSync(
+      "git",
+      ["diff", "--no-ext-diff", "--no-color", base, "--", "service.ts"],
+      { cwd: dir },
+    ).stdout
+    const patchFile = path.join(makeTempDir("ce-scope-patch-"), "exact.patch")
+    writeFileSync(patchFile, patchBytes)
+    const patchSha = createHash("sha256").update(patchBytes).digest("hex")
+
+    const result = run(
+      "python3",
+      [SCOPE_SCRIPT, "--base", base, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      dir,
+    )
+    expect(result.status).toBe(0)
+    const scope = JSON.parse(result.stdout)
+
+    expect(scope.status).toBe("complete")
+    expect(scope.changed_files).toEqual(["service.ts"])
+    expect(scope.changed_lines).toBe(3)
+    expect(scope.exec_lines).toBe(3)
+    expect(scope.exec_nontest_lines).toBe(3)
+    expect(scope.hard_block_classes).toEqual([])
+    expect(scope.hard_block_full).toBe(false)
+    expect(scope.size_band).toBe("small")
+  })
+
+  test("scope helper --patch-file works on a clean worktree and ignores --- / +++ lines inside hunk bodies", () => {
+    const { dir, base } = fixtureRepo()
+    writeFileSync(path.join(dir, "query.sql"), "-- /tmp/old\n-- docs/other.md\nSELECT 1;\n")
+    git(dir, "add", "query.sql")
+    git(dir, "commit", "-qm", "add sql")
+    const sqlBase = git(dir, "rev-parse", "HEAD")
+
+    writeFileSync(path.join(dir, "query.sql"), "++ .env\nSELECT 2;\n")
+    const patchBytes = spawnSync("git", ["diff", "--no-ext-diff", "--no-color", sqlBase], { cwd: dir }).stdout
+    // Restore clean working tree so git diff would report 0 lines.
+    git(dir, "checkout", "--", "query.sql")
+
+    const patchFile = path.join(makeTempDir("ce-scope-clean-"), "sql.patch")
+    writeFileSync(patchFile, patchBytes)
+    const patchSha = createHash("sha256").update(patchBytes).digest("hex")
+
+    const result = run(
+      "python3",
+      [SCOPE_SCRIPT, "--base", sqlBase, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      dir,
+    )
+    expect(result.status).toBe(0)
+    const scope = JSON.parse(result.stdout)
+
+    expect(scope.status).toBe("complete")
+    expect(scope.changed_files).toEqual(["query.sql"])
+    expect(scope.changed_lines).toBe(5)
+    expect(scope.unclassified_lines).toEqual({ ".sql": 5 })
+  })
+
+  test("scope helper --patch-file fails closed with specific reasons on digest mismatch, path traversal, --head conflict, non-diff, and Windows paths", () => {
+    const { dir, base } = fixtureRepo()
+    writeFileSync(path.join(dir, "service.ts"), "export const value = 2\n")
+    const patchBytes = spawnSync("git", ["diff", "--no-ext-diff", "--no-color", base], { cwd: dir }).stdout
+    const patchDir = makeTempDir("ce-scope-bad-")
+    const patchFile = path.join(patchDir, "ok.patch")
+    writeFileSync(patchFile, patchBytes)
+
+    const mismatch = JSON.parse(
+      run("python3", [SCOPE_SCRIPT, "--base", base, "--patch-file", patchFile, "--patch-sha256", "0".repeat(64)], dir)
+        .stdout,
+    )
+    expect(mismatch.status).toBe("unknown")
+    expect(mismatch.hard_block_full).toBe(true)
+    expect(mismatch.reason).toContain("SHA-256 mismatch")
+
+    const shaOnly = JSON.parse(
+      run("python3", [SCOPE_SCRIPT, "--base", base, "--patch-sha256", "0".repeat(64)], dir).stdout,
+    )
+    expect(shaOnly.status).toBe("unknown")
+    expect(shaOnly.reason).toContain("--patch-sha256 requires --patch-file")
+
+    const conflict = JSON.parse(
+      run("python3", [SCOPE_SCRIPT, "--base", base, "--head", base, "--patch-file", patchFile], dir).stdout,
+    )
+    expect(conflict.status).toBe("unknown")
+    expect(conflict.hard_block_full).toBe(true)
+    expect(conflict.reason).toContain("cannot combine --patch-file with --head")
+
+    const nonDiffFile = path.join(patchDir, "nondiff.txt")
+    writeFileSync(nonDiffFile, "just plain text, not a diff\n")
+    const nonDiff = JSON.parse(
+      run("python3", [SCOPE_SCRIPT, "--base", base, "--patch-file", nonDiffFile], dir).stdout,
+    )
+    expect(nonDiff.status).toBe("unknown")
+    expect(nonDiff.reason).toContain("no valid diff headers")
+  })
+
+  test.each([
+    ["posix traversal", "../../etc/passwd"],
+    ["backslash traversal", "..\\etc\\passwd"],
+    ["drive-letter path", "C:/Windows/win.ini"],
+    ["relative-prefix drive-letter path", "./C:/Windows/win.ini"],
+    ["nested drive-letter path", "sub/C:/Windows/win.ini"],
+    ["trailing-dot .git", ".git./config"],
+  ])("scope helper --patch-file rejects %s with path-escape reason", (_label, badPath) => {
+    const { dir, base } = fixtureRepo()
+    const patchDir = makeTempDir("ce-scope-badpath-")
+    const badFile = path.join(patchDir, "bad.patch")
+    writeFileSync(
+      badFile,
+      `diff --git a/${badPath} b/${badPath}\n--- a/${badPath}\n+++ b/${badPath}\n@@ -1 +1 @@\n-a\n+b\n`,
+    )
+    const res = JSON.parse(run("python3", [SCOPE_SCRIPT, "--base", base, "--patch-file", badFile], dir).stdout)
+    expect(res.status).toBe("unknown")
+    expect(res.hard_block_full).toBe(true)
+    expect(res.reason).toContain("escapes repository root")
+  })
+
+  test("scope helper --patch-file counts deleted files, binary patches, executable mode 100755, C-quoted renames, and non-LF hunk separators", () => {
+    const { dir } = fixtureRepo()
+    mkdirSync(path.join(dir, "bin"), { recursive: true })
+    mkdirSync(path.join(dir, "src"), { recursive: true })
+    writeFileSync(path.join(dir, "src/dead.ts"), Array.from({ length: 10 }, (_, i) => `export const d${i} = ${i}`).join("\n") + "\n")
+    writeFileSync(
+      path.join(dir, "src/old.ts"),
+      "export const keep1 = 1\nexport const keep2 = 2\nexport const keep3 = 3\nexport const keep4 = 4\nexport const x = 1\n",
+    )
+    git(dir, "add", ".")
+    git(dir, "commit", "-qm", "patch-feature-base")
+    const featureBase = git(dir, "rev-parse", "HEAD")
+
+    git(dir, "rm", "-q", "src/dead.ts")
+    const scriptPath = path.join(dir, "bin/deploy")
+    writeFileSync(scriptPath, Array.from({ length: 5 }, (_, i) => `echo "step ${i}"`).join("\n") + "\n")
+    chmodSync(scriptPath, 0o755)
+    writeFileSync(path.join(dir, "blob.bin"), Buffer.from([0, 1, 2, 3, 255, 0, 7]))
+    // Non-LF separators inside a hunk line followed by `++ .env` must not desync line counting.
+    git(dir, "mv", "src/old.ts", "src/café.ts")
+    writeFileSync(
+      path.join(dir, "src/café.ts"),
+      "export const keep1 = 1\nexport const keep2 = 2\nexport const keep3 = 3\nexport const keep4 = 4\nexport const x = 'a\rb\fc\u2028d'\n++ .env\n",
+    )
+    git(dir, "add", "-A")
+
+    const patchBytes = spawnSync("git", ["diff", "--no-ext-diff", "--no-color", featureBase], { cwd: dir }).stdout
+    expect(patchBytes.toString("utf8")).toContain('rename to "src/caf')
+    const patchFile = path.join(makeTempDir("ce-scope-full-"), "full.patch")
+    writeFileSync(patchFile, patchBytes)
+    const patchSha = createHash("sha256").update(patchBytes).digest("hex")
+
+    const result = run(
+      "python3",
+      [SCOPE_SCRIPT, "--base", featureBase, "--patch-file", patchFile, "--patch-sha256", patchSha],
+      dir,
+    )
+    expect(result.status).toBe(0)
+    const scope = JSON.parse(result.stdout)
+
+    expect(scope.status).toBe("complete")
+    expect(scope.deleted_files).toEqual(["src/dead.ts"])
+    expect(scope.deleted_exec_nontest_lines).toBe(10)
+    expect(scope.deleted_band).toBe("small")
+    expect(scope.uncounted_files).toBe(1)
+    expect(scope.hard_block_classes).toContain("uncounted")
+    expect(scope.hard_block_full).toBe(true)
+    expect(scope.changed_files).toEqual(["bin/deploy", "blob.bin", "src/café.ts", "src/dead.ts"])
+    // bin/deploy (5 exec lines via 100755) + src/café.ts (1 deleted + 2 added = 3 exec lines) = 8 exec_nontest_lines
+    expect(scope.exec_nontest_lines).toBe(8)
   })
 
   test("scope helper excludes base-only changes after the base advances", () => {
