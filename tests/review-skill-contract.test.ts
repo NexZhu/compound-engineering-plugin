@@ -2112,6 +2112,93 @@ describe("ce-code-review dispatch templates", () => {
     expect(outputContract).toMatch(/`notes` is not a field/)
     expect(template).not.toMatch(/independence_verified/)
   })
+
+  test("security reviewer enforces defensive verification boundary rather than exploit construction", async () => {
+    const content = await readRepoFile(personaPromptPath("security-reviewer"))
+
+    expect(content).toContain("Defensive review boundary")
+    expect(content).toMatch(/verifying defenses and test evidence/i)
+    expect(content).toMatch(/constructing or reproducing exploits/i)
+    expect(content).toMatch(/Do not construct, weaponize, or execute exploit payloads/i)
+    expect(content).not.toMatch(/thinks like an attacker/i)
+    expect(content).not.toMatch(/exploit is constructible/i)
+    expect(content).not.toMatch(/specific exploitable finding/i)
+  })
+
+  test("dispatch isolates restricted reviewers as coverage gaps and surfaces them across report, verdict, mode:agent JSON, focused path, and callers", async () => {
+    const dispatch = await readRepoFile("skills/ce-code-review/references/dispatch-reviewers.md")
+    const report = await readRepoFile("skills/ce-code-review/references/finish-report.md")
+    const template = await readRepoFile("skills/ce-code-review/references/review-output-template.md")
+    const modes = await readRepoFile("skills/ce-code-review/references/modes-and-output.md")
+    const depthPaths = await readRepoFile("skills/ce-code-review/references/depth-paths.md")
+    const recovery = await readRepoFile("skills/ce-code-review/references/cross-model-recovery.md")
+    const finishInput = await readRepoFile("skills/ce-code-review/references/finish-input.md")
+    const catalog = await readRepoFile("skills/ce-code-review/references/persona-catalog.md")
+    const shipping = await readRepoFile("skills/ce-work/references/shipping-workflow.md")
+    const followup = await readRepoFile("skills/ce-work/references/review-findings-followup.md")
+    const lfgSkill = await readRepoFile("skills/lfg/SKILL.md")
+    const lfgFollowup = await readRepoFile("skills/lfg/references/review-followup.md")
+
+    expect(dispatch).toContain("Per-reviewer restriction isolation")
+    expect(dispatch).toMatch(/record it in `failed_reviewers`[^\n]*coverage gap/i)
+    expect(dispatch).toMatch(/continue dispatching and collecting the remaining independent reviewers/i)
+    expect(dispatch).toMatch(/Never abort the whole batch before dispatch/i)
+    expect(dispatch).toMatch(/escalate to the run-level degraded or failed path only when all selected reviewers fail in a multi-agent full-spine batch with no completed reviewer[^\n]*unrecoverable capacity backpressure/i)
+    expect(dispatch).toMatch(/On the focused path \(where inline `correctness` already ran\), a failed or restricted local `adversarial` fallback still returns the focused `"Not ready"` receipt with `coverage\.failed_reviewers`/i)
+    expect(dispatch).toMatch(/non-blocking for run completion[^\n]*caps Verdict/i)
+    expect(dispatch).toMatch(/when any fold-in in-process `adversarial-reviewer` fallback completes[^\n]*`peer\.outcome` is set to `"in-process-fallback"` \(never leaving a raw `"failed"` or `"no-usable-output"`/i)
+    expect(recovery).toMatch(/Never fail the review run[^\n]*caps Verdict/i)
+    expect(recovery).toMatch(/non-blocking for run completion[^\n]*caps Verdict/i)
+    expect(recovery).toMatch(/Transient provider-capacity or rate-limit failure:[^\n]*`peer\.outcome: "in-process-fallback"` once it completes/i)
+    expect(recovery).toMatch(/Max-turn exhaustion:[^\n]*`peer\.outcome: "in-process-fallback"` once it completes/i)
+
+    expect(report).toMatch(/failed\/timed-out\/restricted reviewers \(naming each recorded coverage gap\)/i)
+    expect(template).toMatch(/failed\/timed-out\/restricted reviewers \(naming each recorded coverage gap\)/i)
+
+    // Restricted/failed core or selected reviewers (and uncovered cross-model peers) must never silently pass as Ready to merge.
+    const verdictLine = report.split("\n").find((line) => line.startsWith("10. **Verdict.**"))
+    expect(verdictLine).toBeDefined()
+    expect(verdictLine).toMatch(/non-empty `collection\.failed_reviewers` entry for core `correctness` or any other selected reviewer \(except retrospective-only `learnings` when `roster\.packs\.roots` is empty\) also forbids "Ready to merge"/i)
+    expect(verdictLine).toMatch(/set "Not ready" when `correctness` or `security` failed or was restricted/i)
+    expect(verdictLine).toMatch(/cap at "Ready with fixes" \(or "Not ready" when the unreviewed risk is blocking\) for other missing selected lenses \([^\n]*plus `learnings` when `roster\.packs\.roots` is non-empty\)/i)
+    expect(verdictLine).toMatch(/naming each unreviewed lens and its restriction in the verdict reasoning/i)
+    expect(verdictLine).toMatch(/retrospective-only `learnings` \(when `roster\.packs\.roots` is empty\) stays in Coverage without capping the verdict on its own/i)
+    expect(verdictLine).toMatch(/The same missing-lens cap \(forbidding "Ready to merge", capping at "Ready with fixes" or "Not ready" when the unreviewed risk is blocking, with the gap named in verdict reasoning\) also applies when `peer\.selected` is true and `peer\.outcome` is `"failed"` or `"no-usable-output"`/i)
+
+    // Every reviewer/asset listed in persona-catalog.md must be explicitly classified in the Verdict line.
+    const catalogPersonas = [...catalog.matchAll(/^\| `([a-z0-9-]+)` \|/gm)].map((m) => m[1])
+    expect(catalogPersonas.length).toBeGreaterThanOrEqual(14)
+    for (const persona of catalogPersonas) {
+      expect(verdictLine).toContain(`\`${persona}\``)
+    }
+
+    // mode:agent JSON and focused path must expose failed_reviewers under coverage with finish-input's entry shape, include verdict_reasoning, and keep reviewers to completed lenses.
+    expect(finishInput).toContain('"failed_reviewers": [{ "reviewer": "", "reason": "" }]')
+    expect(modes).toMatch(/`collection\.failed_reviewers` in `finish-input\.json` is non-empty on the full path[^\n]*focused path's local `adversarial` fallback fails or is restricted/i)
+    expect(modes).toContain('`[{"reviewer": "<name>", "reason": "<observed failure or restriction>"}]`')
+    expect(modes).toMatch(/exclude those reviewers from `reviewers`/i)
+    expect(modes).toMatch(/Whenever `verdict` is not `"Ready to merge"`, also include `verdict_reasoning`/i)
+    expect(modes).toMatch(/`\["correctness", "adversarial"\]` when the local fallback completed[^\n]*`coverage\.failed_reviewers` when the local fallback failed or was restricted/i)
+    expect(depthPaths).toMatch(/when that fallback also fails, the receipt's verdict is Not ready/i)
+    expect(depthPaths).toMatch(/When the local `adversarial` fallback completes, set `peer\.outcome` to `"in-process-fallback"` \(never leave a raw `"failed"` or `"no-usable-output"` outcome once the fallback covered the lens\) and `reviewers` to `\["correctness", "adversarial"\]`/i)
+    expect(depthPaths).toMatch(/when the local fallback fails or is restricted, `verdict` is `"Not ready"`, `verdict_reasoning` names the failed or restricted fallback, `reviewers` is `\["correctness"\]`, and `coverage\.failed_reviewers` is `\[\{"reviewer": "adversarial", "reason": "<observed failure or restriction>"\}\]`/i)
+    expect(report).toMatch(/`reviewers` lists the reviewers that completed[^\n]*`coverage\.failed_reviewers`[^\n]*`verdict_reasoning` carries the verdict reasoning/i)
+
+    // Programmatic callers (ce-work and lfg) must inspect verdict, verdict_reasoning, coverage.failed_reviewers, and peer, blocking or recording gaps rather than shipping silently.
+    expect(shipping).toMatch(/`verdict`, `verdict_reasoning` \(when present\), `coverage` \(including any `coverage\.failed_reviewers` entries\), `peer` \(when present\)/i)
+    expect(shipping).toMatch(/still carrying any `verdict: "Not ready"`, non-empty `coverage\.failed_reviewers`, or uncovered `peer` with `peer\.outcome` of `"failed"` or `"no-usable-output"` into that gate/i)
+    expect(shipping).toMatch(/`verdict` is `"Not ready"` and `verdict_reasoning` \(or `coverage\.failed_reviewers` \/ uncovered `peer`\) shows core `correctness`, `security`, or a blocking risk-selected lens failed or was restricted, do not accept it as a leftover risk\. Resolve it within existing permission, or return `status: blocked`/i)
+    expect(shipping).toMatch(/non-blocking `coverage\.failed_reviewers` or uncovered `peer` coverage gap/i)
+    expect(shipping).toMatch(/Skip the gate when there are no justified remaining concerns, no `"Not ready"` verdict, no `coverage\.failed_reviewers` entries, and no uncovered `peer`/i)
+    expect(shipping).toContain("Coverage gap — <reviewer> — <reason>")
+    expect(followup).toMatch(/Parsed JSON \(`status`, `verdict`, `verdict_reasoning`, `coverage`, `peer`, `actionable_findings`/i)
+    expect(followup).toMatch(/`verdict` is `"Not ready"`, `coverage\.failed_reviewers` is non-empty, or `peer` is uncovered \(`peer\.outcome` of `"failed"` or `"no-usable-output"`\), carry `verdict_reasoning` and those failed or restricted reviewer coverage gaps into the Residual Work Gate/i)
+    expect(lfgSkill).toMatch(/or a blocking review coverage gap per that file, stops the run as blocked/i)
+    expect(lfgSkill).toMatch(/a `settled_conflict` stamp or coverage gap from step 4[^\n]*record it durably/i)
+    expect(lfgFollowup).toMatch(/Capture parsed JSON \(`status`, `verdict`, `verdict_reasoning`, `coverage`, `peer`, `actionable_findings`/i)
+    expect(lfgFollowup).toMatch(/`verdict` is `"Not ready"` and `verdict_reasoning` \(or `coverage\.failed_reviewers` \/ an uncovered `peer` with `peer\.outcome` of `"failed"` or `"no-usable-output"`\) shows core `correctness`, `security`, or a blocking risk-selected lens failed or was restricted, stop the pipeline as blocked[^\n]*otherwise carry any non-empty `coverage\.failed_reviewers` entries \(or uncovered `peer` with `peer\.outcome` of `"failed"` or `"no-usable-output"`\) into step 6's durable residual record/i)
+    expect(lfgFollowup).toContain("Coverage gap — <reviewer> — <reason>")
+  })
 })
 
 describe("cross-model fold-in read", () => {
@@ -2153,4 +2240,13 @@ describe("cross-model fold-in read", () => {
       expect(content).not.toMatch(/artifact that does exist/i)
     },
   )
+})
+
+describe("ce-code-review adversarial defensive boundary, caller-supplied patch, and redacted peer evidence", () => {
+  test("adversarial persona states the defensive review boundary without requiring exploit construction", async () => {
+    const persona = await readRepoFile("skills/ce-code-review/references/personas/adversarial-reviewer.md")
+    expect(persona).toContain("Defensive review boundary")
+    expect(persona).toMatch(/Security exploit development[^\n]*neither required nor permitted/i)
+    expect(persona).toMatch(/report that limit in `residual_risks` or `testing_gaps` instead of manufacturing evidence/i)
+  })
 })
