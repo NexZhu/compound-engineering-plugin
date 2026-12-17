@@ -39,7 +39,7 @@ Pass the plan file path from step 1 so `ce-code-review` can verify requirements 
 
 `mode:agent` is report-only **by design**: it reports findings but never edits the tree, and LFG applies the eligible ones in step 5. When narrating progress to the user, frame this as "review found X -> applied X in step 5," not as "code review did not auto-fix." A report-only review followed by an LFG-applied fix is the intended contract, not a gap.
 
-Capture parsed JSON (`status`, `actionable_findings`, `findings`, `artifact_path`, `run_id`) or the markdown Actionable Findings section. If `status` is `failed`, stop and report `reason`.
+Capture parsed JSON (`status`, `verdict`, `verdict_reasoning`, `coverage`, `peer`, `actionable_findings`, `findings`, `artifact_path`, `run_id`) or the markdown Actionable Findings, Coverage, and Verdict sections. If `status` is `failed`, stop and report `reason`. If `verdict` is `"Not ready"` and `verdict_reasoning` (or `coverage.failed_reviewers` / an uncovered `peer` with `peer.outcome` of `"failed"` or `"no-usable-output"`) shows core `correctness`, `security`, or a blocking risk-selected lens failed or was restricted, stop the pipeline as blocked and report the unreviewed lens and reason rather than shipping; otherwise carry any non-empty `coverage.failed_reviewers` entries (or uncovered `peer` with `peer.outcome` of `"failed"` or `"no-usable-output"`) into step 6's durable residual record.
 
 ## Step 5 — apply and persist review fixes
 
@@ -72,7 +72,7 @@ Do not treat `autofix_class` as permission to auto-apply.
 
 Residuals are the findings left over: actionable findings **not** applied in step 5. They are not leftovers from an autofix inside `ce-code-review`. Use the Actionable Findings summary / artifact from step 4.
 
-Two further triggers also require step 6, both outside the apply path: step 4 emitted any `settled_conflict`-stamped findings, or step 2's return carried proceeded-and-flagged `settled_decision_conflicts` entries. These are the findings where the work diverged from a settled decision, and this step is where they get written down somewhere that lasts.
+Two further triggers also require step 6, both outside the apply path: step 4 emitted any `settled_conflict`-stamped findings or non-blocking failed/restricted reviewer coverage gaps (`coverage.failed_reviewers` or an uncovered `peer` with `peer.outcome` of `"failed"` or `"no-usable-output"`), or step 2's return carried proceeded-and-flagged `settled_decision_conflicts` entries. These are the findings where the work diverged from a settled decision or where a selected review lens did not complete, and this step is where they get written down somewhere that lasts.
 
 A residual at this point is undecided, not accepted debt. Step 5 declined it because it needs judgment, and the pipeline does not merge unless the user granted it, so the human reviewing the PR supplies that judgment: fix it in this branch, dismiss it, or file it to carry past merge. The record therefore goes where that reviewer already looks, the PR body. The pipeline files no tickets for these; one ticket per finding, decided by nobody, is how a run of small nits floods a tracker.
 
@@ -81,6 +81,7 @@ A residual at this point is undecided, not accepted debt. Step 5 declined it bec
 - For each unapplied actionable finding: `- [ ] <severity> — <file:line> — <title>`, plus the reviewer's `suggested_fix` on the next line when present.
 - For each `settled_conflict`-stamped finding from step 4: the same bullet plus the conflicting KTD the stamp names — included even though the finding is report-only.
 - For each proceeded-and-flagged `settled_decision_conflicts` entry from step 2: a bullet with the KTD, the evidence, and how it was routed.
+- For each non-blocking `coverage.failed_reviewers` entry (or uncovered `peer` with `peer.outcome` of `"failed"` or `"no-usable-output"`) from step 4: `- [ ] Coverage gap — <reviewer> — <reason>` so the human reviewer sees which selected lens did not inspect the change.
 
 Close the section with the review run context (`run_id`, `artifact_path`). Hand the section to step 9 as PR-description context; `references/shipping.md` says where step 9 passes it into `ce-commit-push-pr`. Step 9 writes the body, so nothing here edits the PR directly, and nothing posts a PR comment for these.
 

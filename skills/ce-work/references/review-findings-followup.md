@@ -10,10 +10,10 @@ This reference loads **after** review has run. In the ce-work shipping flow, ste
 
 Reuse the review output already in hand:
 
-- Parsed JSON (`status`, `actionable_findings`, `findings`, `artifact_path`, `run_id`) **or** the markdown Actionable Findings summary captured by the caller
+- Parsed JSON (`status`, `verdict`, `verdict_reasoning`, `coverage`, `peer`, `actionable_findings`, `findings`, `artifact_path`, `run_id`) **or** the markdown Actionable Findings, Coverage, and Verdict captured by the caller
 - Run artifact dir: `<artifact-path>/` (`review.json`, per-reviewer JSON for `why_it_matters`)
 
-If `status` is `failed`, stop shipping and report `reason`. If `degraded`, note partial reviewer coverage before applying anything.
+If `status` is `failed`, stop shipping and report `reason`. If `degraded`, note partial reviewer coverage before applying anything. If `verdict` is `"Not ready"`, `coverage.failed_reviewers` is non-empty, or `peer` is uncovered (`peer.outcome` of `"failed"` or `"no-usable-output"`), carry `verdict_reasoning` and those failed or restricted reviewer coverage gaps into the Residual Work Gate so an unreviewed core or risk-selected lens never ships silently.
 
 ### Fallback — invoke `ce-code-review` only for cold callers
 

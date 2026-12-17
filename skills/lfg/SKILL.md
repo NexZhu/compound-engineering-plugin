@@ -38,13 +38,13 @@ Resolve every skill named here against the host's available-skills list and invo
 
 3. **Read `references/review-followup.md` now**; it governs steps 3 through 8. Invoke the `ce-simplify-code` skill with `mode:pipeline` and `size-cutoff:30` on the diff that file scopes; skip only the invocation for a docs-only or roughly sub-10-line change.
 
-4. Invoke the `ce-code-review` skill with `mode:agent plan:<plan-path-from-step-1>`; with no plan, omit `plan:`. A `settled_conflict` finding whose evidence shows the settled decision cannot work (infeasible, wrong-thing, or destructive) stops the pipeline as blocked, with the finding reported, before the shipping precondition.
+4. Invoke the `ce-code-review` skill with `mode:agent plan:<plan-path-from-step-1>`; omit `plan:` if none. A `settled_conflict` invalidating a settled decision, or a blocking review coverage gap per that file, stops the run as blocked before the shipping precondition.
 
 **Shipping precondition (every push from step 5 on).** Run `git remote` once. No remote, or `mode:local-only`, means local-only: make every commit the steps call for, but skip every push, PR create/edit, and CI-watch action, including step 10 in full. That is terminal, not an error.
 
 5. **Apply and persist review fixes** as that file defines. Do not proceed to the residual handoff, run browser tests, or output DONE while eligible review fixes remain only in the working tree uncommitted.
 
-6. **Autonomous residual handoff**: whenever an unapplied actionable finding, a `settled_conflict` stamp from step 4, or a proceeded-and-flagged `settled_decision_conflicts` entry from step 2 exists, record it durably per that file: in the PR body, or in tickets or the DONE report when no PR will exist. Skip only when none of the three exists. Do not output DONE until the residuals are durable. Never block DONE on tracker filing failures once the report states them. Do not prompt the user.
+6. **Autonomous residual handoff**: whenever an unapplied actionable finding, a `settled_conflict` stamp or coverage gap from step 4, or a proceeded-and-flagged `settled_decision_conflicts` entry from step 2 exists, record it durably per that file: in the PR body, or in tickets or the DONE report when no PR will exist. Skip only when none of the three exists. Do not output DONE until the residuals are durable. Never block DONE on tracker filing failures once the report states them. Do not prompt the user.
 
 7. Invoke the `ce-compound` skill with `mode:non-interactive` when the run corrected a wrong belief about how something behaves; that file states the condition.
 
